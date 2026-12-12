@@ -28,6 +28,10 @@ struct ConversationView: View {
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
+    @State private var isHolding = false
+    @State private var holdCancel = false
+    @State private var holdStartY: CGFloat = 0
+    @State private var holdStartDate = Date()
 
     private var conversation: Conversation? {
         chat.conversation(with: conversationID)
@@ -46,7 +50,10 @@ struct ConversationView: View {
             headerBar
             content
             Divider()
-            if !pendingAttachments.isEmpty && !voiceMode {
+            if isHolding {
+                holdRecordingPanel
+                Divider()
+            } else if !pendingAttachments.isEmpty && !voiceMode {
                 attachmentPreviewBar
                 Divider()
             }
@@ -229,7 +236,7 @@ struct ConversationView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Text("输入问题，或点击照片图标上传图片。支持 Markdown 与代码块。")
+            Text("输入问题，或按住麦克风说话、拍照、上传文件。支持 Markdown 与代码块。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -357,12 +364,12 @@ struct ConversationView: View {
             }
             .disabled(chat.isStreaming)
 
-            Button {
-                startVoiceMode()
-            } label: {
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 24))
-            }
+            Image(systemName: isHolding ? "waveform" : "mic.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(isHolding ? Color.accentColor : Color.primary)
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
+                .gesture(holdToTalkGesture)
 
             TextField("输入消息…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
@@ -528,8 +535,107 @@ struct ConversationView: View {
         voiceMode = false
         turnState = .idle
         pulseScale = 1.0
+        isHolding = false
         voice.stop()
         speechPlayer.stop()
+    }
+
+    // MARK: - 按住说话
+
+    private var holdToTalkGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if !isHolding {
+                    isHolding = true
+                    holdCancel = false
+                    holdStartY = value.startLocation.y
+                    holdStartDate = Date()
+                    startHoldRecording()
+                }
+                holdCancel = (holdStartY - value.location.y) > 60
+            }
+            .onEnded { _ in
+                finishHoldRecording()
+            }
+    }
+
+    private func startHoldRecording() {
+        liveText = ""
+        Task {
+            let ok = await voice.requestPermission()
+            guard ok else {
+                await MainActor.run {
+                    chat.errorMessage = voice.errorMessage ?? "无法使用语音识别。"
+                    isHolding = false
+                }
+                return
+            }
+            await MainActor.run {
+                voice.start(onTranscript: { text in
+                    liveText = text
+                })
+            }
+        }
+    }
+
+    private func finishHoldRecording() {
+        guard isHolding else { return }
+        let duration = Date().timeIntervalSince(holdStartDate)
+        isHolding = false
+        voice.stop()
+
+        if holdCancel {
+            liveText = ""
+            return
+        }
+        let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 轻点（几乎没按住）视为进入连续语音对话模式
+        if duration < 0.35 && text.isEmpty {
+            startVoiceMode()
+            return
+        }
+        guard !text.isEmpty else {
+            chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
+            return
+        }
+
+        chat.send(text: text, attachments: [], in: conversationID)
+        draft = ""
+        liveText = ""
+        // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
+        if chat.isStreaming {
+            voiceMode = true
+            turnState = .thinking
+        }
+    }
+
+    private var holdRecordingPanel: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: holdCancel ? "arrow.up.circle.fill" : "waveform")
+                    .foregroundStyle(holdCancel ? Color.red : Color.accentColor)
+                Text(holdCancel ? "松开取消发送" : "松开发送 · 上滑取消")
+                    .font(.subheadline)
+                    .foregroundStyle(holdCancel ? Color.red : Color.secondary)
+            }
+            Group {
+                if liveText.isEmpty {
+                    Text("请说话…")
+                        .foregroundStyle(Color.secondary)
+                } else {
+                    Text(liveText)
+                        .foregroundStyle(Color.primary)
+                }
+            }
+            .font(.callout)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity)
+        .background(holdCancel ? Color.red.opacity(0.08) : Color.accentColor.opacity(0.06))
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
