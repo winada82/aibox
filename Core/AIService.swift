@@ -94,6 +94,71 @@ enum AIService {
         }
     }
 
+    // MARK: - 获取模型列表
+
+    static func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty,
+              let url = URL(string: base + "/models"),
+              url.scheme != nil else {
+            throw AIServiceError.invalidURL(baseURL)
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AIServiceError.http(0, "无效的服务器响应")
+        }
+        if http.statusCode != 200 {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw AIServiceError.http(http.statusCode, errorMessage(from: body))
+        }
+
+        let names = parseModelNames(data)
+        if names.isEmpty {
+            throw AIServiceError.http(200, "模型列表为空或格式不支持")
+        }
+        return names.sorted()
+    }
+
+    private static func parseModelNames(_ data: Data) -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+
+        var items: [Any] = []
+        if let dict = json as? [String: Any] {
+            if let list = dict["data"] as? [Any] {
+                items = list
+            } else if let list = dict["models"] as? [Any] {
+                items = list
+            }
+        } else if let list = json as? [Any] {
+            items = list
+        }
+
+        var names: [String] = []
+        for item in items {
+            if let value = item as? String {
+                names.append(value)
+            } else if let dict = item as? [String: Any] {
+                if let id = dict["id"] as? String {
+                    names.append(id)
+                } else if let name = dict["name"] as? String {
+                    names.append(name)
+                } else if let model = dict["model"] as? String {
+                    names.append(model)
+                }
+            }
+        }
+        return Array(Set(names)).sorted()
+    }
+
     private static func extractDelta(from json: String) -> String? {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -116,3 +181,4 @@ enum AIService {
         return String(body.prefix(200))
     }
 }
+

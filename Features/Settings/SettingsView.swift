@@ -142,6 +142,10 @@ struct ProviderEditorView: View {
     @State private var baseURL: String
     @State private var model: String
     @State private var apiKey = ""
+    @State private var fetchingModels = false
+    @State private var fetchedModels: [String] = []
+    @State private var fetchError: String?
+    @State private var modelFilter = ""
 
     init(mode: Mode) {
         self.mode = mode
@@ -194,14 +198,76 @@ struct ProviderEditorView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    TextField("模型名称", text: $model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                 }
 
                 Section("API Key") {
                     SecureField(isAdd ? "粘贴 API Key" : "留空则保持不变", text: $apiKey)
                     Text("Key 会保存到钥匙串，不会写进项目文件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("模型") {
+                    HStack(spacing: 8) {
+                        TextField("模型名称", text: $model)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            fetchModelsFromAPI()
+                        } label: {
+                            if fetchingModels {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Label("获取模型", systemImage: "arrow.down.circle")
+                                    .font(.footnote)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(fetchingModels || baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let fetchError {
+                        Text(fetchError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    if !fetchedModels.isEmpty {
+                        Text("共 \(fetchedModels.count) 个模型 · 点击选择")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        TextField("搜索模型", text: $modelFilter)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        ForEach(filteredModels, id: \.self) { option in
+                            Button {
+                                model = option
+                            } label: {
+                                HStack {
+                                    Text(option)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if option == model {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if filteredModels.isEmpty {
+                            Text("没有匹配的模型")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text("点击「获取模型」会请求 /models；也可以手动填写模型名称。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -227,6 +293,42 @@ struct ProviderEditorView: View {
                         )
                 }
             }
+        }
+    }
+
+    private var effectiveAPIKey: String {
+        let typed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty { return typed }
+        if let existing { return settings.apiKey(for: existing) }
+        return ""
+    }
+
+    private var filteredModels: [String] {
+        let query = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        if query.isEmpty { return fetchedModels }
+        return fetchedModels.filter { $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    private func fetchModelsFromAPI() {
+        fetchError = nil
+        fetchedModels = []
+        modelFilter = ""
+        Task { await loadModels() }
+    }
+
+    @MainActor
+    private func loadModels() async {
+        fetchingModels = true
+        defer { fetchingModels = false }
+
+        do {
+            let models = try await AIService.fetchModels(baseURL: baseURL, apiKey: effectiveAPIKey)
+            fetchedModels = models
+            if models.isEmpty {
+                fetchError = "接口返回的模型列表为空"
+            }
+        } catch {
+            fetchError = error.localizedDescription
         }
     }
 
@@ -256,6 +358,8 @@ struct ProviderEditorView: View {
         dismiss()
     }
 }
+
+
 
 
 

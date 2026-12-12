@@ -4,6 +4,7 @@
 
 - **App**：SwiftUI，iOS 17+
 - **模型接入**：任何 OpenAI 兼容的云端接口（OpenAI、DeepSeek、月之暗面 Kimi、智谱 GLM、SiliconFlow、OpenRouter、Ollama 等）
+- **模型发现**：添加服务商时可点「获取模型」，请求 `/models` 后从列表中选择模型
 - **聊天体验**：SSE 流式输出、Markdown / 代码块渲染、复制消息、重新生成、停止生成
 - **会话管理**：新建、重命名、删除、清空，历史保存在本机
 - **安全**：API Key 存进 iOS 钥匙串，不写入代码或配置文件
@@ -33,7 +34,7 @@ project.yml     XcodeGen 工程定义（CI 上自动生成 .xcodeproj）
 打开 App →「设置」→「添加服务商」：
 
 - 选择预设（OpenAI / DeepSeek / Kimi / 智谱 / SiliconFlow / OpenRouter），或选「自定义」
-- 填写 **Base URL**、**模型名称**、**API Key**
+- 填写 **Base URL**、**API Key**，然后点「获取模型」拉取模型列表并选择；也可手动填写模型名称
 - 点击服务商行，把它设为当前服务商
 
 程序会自动在 Base URL 后拼 `/chat/completions`，所以 Base URL 一般写到 `/v1` 为止，例如：
@@ -94,3 +95,4 @@ open AiBox.xcodeproj
 - Claude 原生协议（Anthropic Messages API）
 - 会话导出、导入、iCloud 同步
 - 表情/头像与主题定制
+
