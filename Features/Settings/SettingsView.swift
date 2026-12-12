@@ -5,6 +5,8 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
     @State private var showingAdd = false
     @State private var editingProvider: ProviderProfile?
+    @State private var editingTemplate: PromptTemplate?
+    @State private var showingTemplateAdd = false
 
     var body: some View {
         NavigationStack {
@@ -12,6 +14,7 @@ struct SettingsView: View {
                 providerSection
                 parametersSection
                 systemPromptSection
+                promptTemplateSection
                 aboutSection
             }
             .navigationTitle("设置")
@@ -20,6 +23,12 @@ struct SettingsView: View {
             }
             .sheet(item: $editingProvider) { provider in
                 ProviderEditorView(mode: .edit(provider))
+            }
+            .sheet(item: $editingTemplate) { template in
+                PromptTemplateEditorView(template: template)
+            }
+            .sheet(isPresented: $showingTemplateAdd) {
+                PromptTemplateEditorView(template: nil)
             }
         }
     }
@@ -117,6 +126,58 @@ struct SettingsView: View {
         }
     }
 
+    private var promptTemplateSection: some View {
+        Section("提示词模板") {
+            if settings.settings.promptTemplates.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("还没有模板。添加常用提示词后，聊天页右上角菜单 →「提示词模板」可一键插入。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("添加 3 个示例模板") {
+                        settings.addPromptTemplate(PromptTemplate(name: "英语老师", content: "你是一位资深英语老师。用中文讲解语法和用法，多给出贴近生活的例句；我表达有误时，温和地纠正并解释。"))
+                        settings.addPromptTemplate(PromptTemplate(name: "代码审查", content: "你是一位资深软件工程师。审查我给出的代码：指出潜在 bug、性能问题和改进建议，按重要程度排序，并给出修改后的代码示例。"))
+                        settings.addPromptTemplate(PromptTemplate(name: "中英互译", content: "你是一位专业翻译。把输入内容在中文和英文之间互译：保持原意和语气，术语准确，必要时在括号里注释说明。只输出译文。"))
+                    }
+                    .font(.footnote)
+                }
+            } else {
+                ForEach(settings.settings.promptTemplates) { template in
+                    Button {
+                        editingTemplate = template
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(template.name)
+                            Text(template.content)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            settings.deletePromptTemplate(template.id)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                        Button {
+                            editingTemplate = template
+                        } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                        .tint(.blue)
+                    }
+                }
+            }
+
+            Button {
+                showingTemplateAdd = true
+            } label: {
+                Label("添加模板", systemImage: "plus")
+            }
+        }
+    }
+
     private var aboutSection: some View {
         Section("关于") {
             Text("API Key 存放在 iOS 钥匙串中，对话与设置保存在本机。")
@@ -150,6 +211,9 @@ struct ProviderEditorView: View {
     @State private var modelFilter = ""
     @State private var selectedModels: Set<String> = []
     @State private var availableModels: [String] = []
+    @State private var testingConnection = false
+    @State private var connectionMessage: String?
+    @State private var connectionSuccess: Bool?
 
     init(mode: Mode) {
         self.mode = mode
@@ -211,6 +275,27 @@ struct ProviderEditorView: View {
                     Text("Key 会保存到钥匙串，不会写进项目文件。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Button {
+                        Task { await runConnectionTest() }
+                    } label: {
+                        if testingConnection {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("测试中…")
+                            }
+                        } else {
+                            Label("测试连接", systemImage: "dot.radiowaves.right")
+                        }
+                    }
+                    .disabled(testingConnection)
+
+                    if let connectionMessage {
+                        Text(connectionMessage)
+                            .font(.caption)
+                            .foregroundStyle(connectionSuccess == true ? Color.green : Color.red)
+                    }
                 }
 
                 Section("模型") {
@@ -363,6 +448,42 @@ struct ProviderEditorView: View {
         if !typed.isEmpty { return typed }
         if let existing { return settings.apiKey(for: existing) }
         return ""
+    }
+
+    /// 连通性测试：先试 /models，失败再试真实对话接口
+    @MainActor
+    private func runConnectionTest() async {
+        testingConnection = true
+        connectionMessage = nil
+        defer { testingConnection = false }
+
+        do {
+            let models = try await AIService.fetchModels(baseURL: baseURL, apiKey: effectiveAPIKey)
+            connectionSuccess = true
+            connectionMessage = "连接成功：模型接口正常，共 \(models.count) 个模型"
+            return
+        } catch {
+            let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedModel.isEmpty else {
+                connectionSuccess = false
+                connectionMessage = "连接失败：\(error.localizedDescription)"
+                return
+            }
+            do {
+                let url = try AIService.completionsURL(baseURL: baseURL)
+                let payload = ChatPayload(
+                    model: trimmedModel,
+                    messages: [ChatPayload.Message(role: "user", content: "ping")],
+                    temperature: 0
+                )
+                _ = try await AIService.chatOnce(url: url, apiKey: effectiveAPIKey, payload: payload)
+                connectionSuccess = true
+                connectionMessage = "连接成功：对话接口正常"
+            } catch {
+                connectionSuccess = false
+                connectionMessage = "连接失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private var filteredModels: [String] {

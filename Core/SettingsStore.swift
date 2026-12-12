@@ -65,6 +65,24 @@ final class SettingsStore: ObservableObject {
         persist()
     }
 
+    // MARK: - 提示词模板
+
+    func addPromptTemplate(_ template: PromptTemplate) {
+        settings.promptTemplates.append(template)
+        persist()
+    }
+
+    func updatePromptTemplate(_ template: PromptTemplate) {
+        guard let idx = settings.promptTemplates.firstIndex(where: { $0.id == template.id }) else { return }
+        settings.promptTemplates[idx] = template
+        persist()
+    }
+
+    func deletePromptTemplate(_ id: String) {
+        settings.promptTemplates.removeAll { $0.id == id }
+        persist()
+    }
+
     func deleteProvider(_ providerID: String) {
         settings.providers.removeAll { $0.id == providerID }
         Keychain.delete(Keychain.key(forProvider: providerID))

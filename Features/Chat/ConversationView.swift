@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import PhotosUI
+import UniformTypeIdentifiers
 
 struct ConversationView: View {
     let conversationID: String
@@ -15,6 +16,12 @@ struct ConversationView: View {
     @State private var isLoadingImages = false
     @State private var showModelPicker = false
     @State private var showCamera = false
+    @State private var showTemplates = false
+    @State private var showPersona = false
+    @State private var showFileImporter = false
+    @State private var voiceBase = ""
+    @StateObject private var voice = VoiceInputManager()
+    @ObservedObject private var speechPlayer = SpeechPlayer.shared
     @FocusState private var inputFocused: Bool
 
     private var conversation: Conversation? {
@@ -53,6 +60,17 @@ struct ConversationView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
+                        showTemplates = true
+                    } label: {
+                        Label("提示词模板", systemImage: "text.badge.plus")
+                    }
+                    Button {
+                        showPersona = true
+                    } label: {
+                        Label("会话人设", systemImage: "person.crop.circle")
+                    }
+                    Divider()
+                    Button {
                         chat.regenerate(conversationID: conversationID)
                     } label: {
                         Label("重新生成回复", systemImage: "arrow.clockwise")
@@ -85,6 +103,23 @@ struct ConversationView: View {
                 }
             }
         }
+        .sheet(isPresented: $showTemplates) {
+            TemplatePickerSheet { template in
+                insertTemplate(template)
+            }
+        }
+        .sheet(isPresented: $showPersona) {
+            PersonaSheet(conversationID: conversationID)
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.pdf, .plainText, .utf8PlainText, .text, .json, .commaSeparatedText, .xml],
+                      allowsMultipleSelection: false) { result in
+            handleFileImport(result)
+        }
+        .onDisappear {
+            speechPlayer.stop()
+            if voice.isRecording { voice.stop() }
+        }
         .onChange(of: pickerItems) { _, items in
             handlePickerChange(items)
         }
@@ -111,6 +146,10 @@ struct ConversationView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 }
+            }
+            if let conversation, !conversation.systemPrompt.isEmpty {
+                Image(systemName: "person.crop.circle.fill")
+                    .foregroundStyle(.purple)
             }
             Spacer()
         }
@@ -216,7 +255,22 @@ struct ConversationView: View {
                     .font(.system(size: 24))
             }
             .disabled(chat.isStreaming || pendingAttachments.count >= 6)
-            .padding(.leading, 2)
+
+            Button {
+                showFileImporter = true
+            } label: {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 23))
+            }
+            .disabled(chat.isStreaming)
+
+            Button {
+                toggleVoice()
+            } label: {
+                Image(systemName: voice.isRecording ? "stop.circle.fill" : "mic.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(voice.isRecording ? Color.red : Color.primary)
+            }
 
             TextField("输入消息…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
@@ -294,6 +348,69 @@ struct ConversationView: View {
         chat.send(text: text, attachments: attachments, in: conversationID)
         draft = ""
         pendingAttachments = []
+    }
+
+    private func insertTemplate(_ template: PromptTemplate) {
+        let content = template.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        draft = draft.isEmpty ? content : draft + "\n\n" + content
+        inputFocused = true
+    }
+
+    private func toggleVoice() {
+        if voice.isRecording {
+            voice.stop()
+            return
+        }
+        voiceBase = draft
+        Task {
+            let ok = await voice.requestPermission()
+            guard ok else {
+                await MainActor.run {
+                    chat.errorMessage = voice.errorMessage ?? "无法使用语音识别。"
+                }
+                return
+            }
+            await MainActor.run {
+                voice.start { text in
+                    draft = voiceBase.isEmpty ? text : voiceBase + " " + text
+                }
+            }
+        }
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else { return }
+        Task {
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                var text = try FileTextExtractor.extractText(from: url)
+                let name = url.lastPathComponent
+                let maxChars = 30000
+                var truncated = false
+                if text.count > maxChars {
+                    text = String(text.prefix(maxChars))
+                    truncated = true
+                }
+                guard !text.isEmpty else {
+                    await MainActor.run {
+                        chat.errorMessage = "「\(name)」没有可提取的文字。"
+                    }
+                    return
+                }
+                let block = "【文件：\(name)\(truncated ? "，内容过长已截断" : "")】\n\(text)\n【文件结束】"
+                await MainActor.run {
+                    draft = draft.isEmpty ? block : block + "\n\n" + draft
+                }
+            } catch {
+                await MainActor.run {
+                    chat.errorMessage = "文件读取失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {

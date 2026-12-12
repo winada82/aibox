@@ -256,6 +256,8 @@ struct CodeBlockView: View {
 struct MessageBubble: View {
     let message: ChatMessage
 
+    @ObservedObject private var speechPlayer = SpeechPlayer.shared
+
     private var isUser: Bool { message.role == .user }
 
     var body: some View {
@@ -298,6 +300,20 @@ struct MessageBubble: View {
                     Label("生成出错", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.red)
+                }
+
+                if message.role == .assistant && !message.content.isEmpty && !message.isError {
+                    Button {
+                        speechPlayer.toggleSpeak(message.content, messageID: message.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
+                            Text(speechPlayer.speakingMessageID == message.id ? "停止朗读" : "朗读")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 

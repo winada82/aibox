@@ -94,6 +94,61 @@ enum AIService {
         }
     }
 
+    // MARK: - 非流式请求（用于标题生成、连通性测试）
+
+    static func chatOnce(url: URL, apiKey: String, payload: ChatPayload) async throws -> String {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let body: [String: Any] = [
+            "model": payload.model,
+            "messages": payload.messages.map { ["role": $0.role, "content": $0.content] },
+            "temperature": payload.temperature,
+            "stream": false
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AIServiceError.http(0, "无效的服务器响应")
+        }
+        if http.statusCode != 200 {
+            throw AIServiceError.http(http.statusCode, errorMessage(from: String(data: data, encoding: .utf8) ?? ""))
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let message = first["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw AIServiceError.http(200, "响应格式不支持")
+        }
+        return content
+    }
+
+    /// 根据对话首条消息生成简短会话标题
+    static func generateTitle(url: URL, apiKey: String, model: String, userText: String, assistantText: String) async throws -> String {
+        let system = "根据对话内容生成一个不超过12个字的标题。只输出标题本身，不要引号、标点、编号或解释。"
+        var excerpt = userText.isEmpty ? "（用户发送了一张图片）" : String(userText.prefix(500))
+        if !assistantText.isEmpty {
+            excerpt += "\n助手回复摘要：" + String(assistantText.prefix(300))
+        }
+        let payload = ChatPayload(
+            model: model,
+            messages: [
+                ChatPayload.Message(role: "system", content: system),
+                ChatPayload.Message(role: "user", content: excerpt)
+            ],
+            temperature: 0.3
+        )
+        let raw = try await chatOnce(url: url, apiKey: apiKey, payload: payload)
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'「」『』#*·.。：:、"))
+    }
+
     // MARK: - 获取模型列表
 
     static func fetchModels(baseURL: String, apiKey: String) async throws -> [String] {

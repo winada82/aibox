@@ -34,3 +34,5 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSCameraUsageDescription: "AiBox 需要相机权限，用于在对话中拍照发送图片。"
+        NSMicrophoneUsageDescription: "AiBox 需要麦克风权限，用于语音输入转文字。"
+        NSSpeechRecognitionUsageDescription: "AiBox 使用语音识别将你的语音转换为文字。"

@@ -108,11 +108,44 @@ struct ProviderProfile: Identifiable, Codable, Hashable {
     }
 }
 
+/// 提示词模板（角色卡）：保存常用提示词，聊天页一键插入
+struct PromptTemplate: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String
+    var content: String
+}
+
 struct AppSettings: Codable {
     var providers: [ProviderProfile]
     var activeProviderID: String
     var temperature: Double = 0.7
     var globalSystemPrompt: String = ""
+    var promptTemplates: [PromptTemplate] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates
+    }
+
+    init(providers: [ProviderProfile],
+         activeProviderID: String,
+         temperature: Double = 0.7,
+         globalSystemPrompt: String = "",
+         promptTemplates: [PromptTemplate] = []) {
+        self.providers = providers
+        self.activeProviderID = activeProviderID
+        self.temperature = temperature
+        self.globalSystemPrompt = globalSystemPrompt
+        self.promptTemplates = promptTemplates
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        providers = try container.decode([ProviderProfile].self, forKey: .providers)
+        activeProviderID = try container.decode(String.self, forKey: .activeProviderID)
+        temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.7
+        globalSystemPrompt = try container.decodeIfPresent(String.self, forKey: .globalSystemPrompt) ?? ""
+        promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates) ?? []
+    }
 
     static func makeDefault() -> AppSettings {
         let deepseek = ProviderProfile(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")

@@ -139,20 +139,25 @@ final class ChatStore: ObservableObject {
         }
         let apiKey = SettingsStore.shared.apiKey(for: provider)
 
+        let needsAutoTitle = conversations[idx].title == "新对话"
         conversations[idx].messages.append(ChatMessage(role: .user, content: trimmed, attachments: attachments))
-        if conversations[idx].title == "新对话" {
+        var provisionalTitle = conversations[idx].title
+        if needsAutoTitle {
             let titleSource = trimmed.isEmpty ? "图片对话" : trimmed
             conversations[idx].title = String(titleSource.prefix(24))
+            provisionalTitle = conversations[idx].title
         }
         let assistantID = UUID().uuidString
         conversations[idx].messages.append(ChatMessage(id: assistantID, role: .assistant, content: ""))
         conversations[idx].updatedAt = Date()
         scheduleSave()
 
-        startStream(conversationID: conversationID, assistantID: assistantID, provider: provider, apiKey: apiKey)
+        startStream(conversationID: conversationID, assistantID: assistantID, provider: provider, apiKey: apiKey,
+                    autoTitle: needsAutoTitle, provisionalTitle: provisionalTitle, userText: trimmed)
     }
 
-    private func startStream(conversationID: String, assistantID: String, provider: ProviderProfile, apiKey: String) {
+    private func startStream(conversationID: String, assistantID: String, provider: ProviderProfile, apiKey: String,
+                             autoTitle: Bool = false, provisionalTitle: String = "", userText: String = "") {
         guard let conv = conversation(with: conversationID) else { return }
         let payload = buildPayload(provider: provider, conversation: conv)
 
@@ -200,6 +205,10 @@ final class ChatStore: ObservableObject {
             }
             self.finishStreaming(conversationID)
             self.scheduleSave()
+            if autoTitle, !accumulated.isEmpty {
+                self.generateAutoTitle(conversationID: conversationID, provider: provider, apiKey: apiKey,
+                                       provisionalTitle: provisionalTitle, userText: userText, assistantText: accumulated)
+            }
         }
     }
 
@@ -288,6 +297,35 @@ final class ChatStore: ObservableObject {
             return override
         }
         return provider.model
+    }
+
+    func setSystemPrompt(_ text: String, for conversationID: String) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        conversations[idx].systemPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversations[idx].updatedAt = Date()
+        scheduleSave()
+    }
+
+    /// 首条回复完成后，用模型生成简短会话标题
+    private func generateAutoTitle(conversationID: String, provider: ProviderProfile, apiKey: String,
+                                   provisionalTitle: String, userText: String, assistantText: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            guard let conv = self.conversation(with: conversationID), conv.title == provisionalTitle else { return }
+            do {
+                let url = try AIService.completionsURL(baseURL: provider.baseURL)
+                let model = self.activeModel(for: conversationID)
+                let title = try await AIService.generateTitle(url: url, apiKey: apiKey, model: model,
+                                                              userText: userText, assistantText: assistantText)
+                guard !title.isEmpty,
+                      let idx = self.conversations.firstIndex(where: { $0.id == conversationID }),
+                      self.conversations[idx].title == provisionalTitle else { return }
+                self.conversations[idx].title = String(title.prefix(20))
+                self.scheduleSave()
+            } catch {
+                // 生成失败时保留临时标题
+            }
+        }
     }
 
     func setModel(_ model: String?, for conversationID: String) {
