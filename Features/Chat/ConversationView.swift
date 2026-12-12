@@ -232,16 +232,28 @@ struct ConversationView: View {
         isLoadingImages = true
         Task {
             var loaded: [ChatAttachment] = []
+            var failed = 0
             for item in items {
                 if let data = try? await item.loadTransferable(type: Data.self),
                    let attachment = await chat.createAttachment(from: data) {
                     loaded.append(attachment)
+                } else {
+                    failed += 1
                 }
             }
             await MainActor.run {
-                pendingAttachments.append(contentsOf: loaded)
+                let capacity = max(0, 6 - pendingAttachments.count)
+                let accepted = Array(loaded.prefix(capacity))
+                let overflow = loaded.count - accepted.count
+                pendingAttachments.append(contentsOf: accepted)
                 pickerItems = []
                 isLoadingImages = false
+                if failed > 0 || overflow > 0 {
+                    var msg = ""
+                    if failed > 0 { msg += "\(failed) 张图片读取失败，请重试。" }
+                    if overflow > 0 { msg += "一个对话最多 6 张图片，多余的 \(overflow) 张未添加。" }
+                    chat.errorMessage = msg
+                }
             }
         }
     }

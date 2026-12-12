@@ -34,7 +34,13 @@ final class ChatStore: ObservableObject {
         let resized = downscale(image, maxDimension: 1280)
         guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
         let attachment = ChatAttachment(fileName: UUID().uuidString + ".jpg")
-        try? jpeg.write(to: attachment.fileURL, options: .atomic)
+        let dir = attachment.fileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try jpeg.write(to: attachment.fileURL, options: .atomic)
+        } catch {
+            return nil
+        }
         return attachment
     }
 
@@ -175,7 +181,13 @@ final class ChatStore: ObservableObject {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 // 用户手动停止：保留已生成的部分内容
             } catch {
-                let description = error.localizedDescription
+                var description = error.localizedDescription
+                let hasImages = self.conversations.first(where: { $0.id == conversationID })?
+                    .messages.contains { $0.role == .user && !$0.attachments.isEmpty } ?? false
+                let lowered = description.lowercased()
+                if hasImages && (lowered.contains("image") || lowered.contains("media_type") || lowered.contains("vision") || description.contains("图片")) {
+                    description += "\n\n提示：当前模型可能不支持图片输入，请在「模型」中选择支持视觉的模型（如 gpt-4o、GLM-4V、Qwen-VL）后重试。"
+                }
                 self.updateMessage(conversationID, assistantID) { msg in
                     if msg.content.isEmpty {
                         msg.content = description
@@ -262,6 +274,8 @@ final class ChatStore: ObservableObject {
                     "type": "image_url",
                     "image_url": ["url": "data:\(mime);base64,\(base64)"]
                 ])
+            } else {
+                parts.append(["type": "text", "text": "（一张图片读取失败）"])
             }
         }
         return parts
