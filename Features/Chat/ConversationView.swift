@@ -19,10 +19,15 @@ struct ConversationView: View {
     @State private var showTemplates = false
     @State private var showPersona = false
     @State private var showFileImporter = false
-    @State private var voiceBase = ""
     @StateObject private var voice = VoiceInputManager()
     @ObservedObject private var speechPlayer = SpeechPlayer.shared
     @FocusState private var inputFocused: Bool
+
+    private enum VoiceTurnState { case idle, listening, thinking, speaking }
+    @State private var voiceMode = false
+    @State private var turnState: VoiceTurnState = .idle
+    @State private var liveText = ""
+    @State private var pulseScale: CGFloat = 1.0
 
     private var conversation: Conversation? {
         chat.conversation(with: conversationID)
@@ -41,11 +46,15 @@ struct ConversationView: View {
             headerBar
             content
             Divider()
-            if !pendingAttachments.isEmpty {
+            if !pendingAttachments.isEmpty && !voiceMode {
                 attachmentPreviewBar
                 Divider()
             }
-            inputBar
+            if voiceMode {
+                voiceModeCard
+            } else {
+                inputBar
+            }
         }
         .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
@@ -122,6 +131,14 @@ struct ConversationView: View {
         }
         .onChange(of: pickerItems) { _, items in
             handlePickerChange(items)
+        }
+        .onChange(of: chat.streamingConversationID) { _, newValue in
+            handleStreamStateChanged(newValue)
+        }
+        .onChange(of: speechPlayer.speakingMessageID) { _, newValue in
+            if voiceMode, turnState == .speaking, newValue == nil {
+                restartListening()
+            }
         }
         .alert("提示", isPresented: Binding(
             get: { chat.errorMessage != nil },
@@ -240,6 +257,82 @@ struct ConversationView: View {
         }
     }
 
+    private var voiceModeCard: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill((turnState == .speaking ? Color.orange : Color.accentColor).opacity(0.15))
+                    .frame(width: 76, height: 76)
+                    .scaleEffect(pulseScale)
+                Image(systemName: turnState == .listening ? "waveform" : (turnState == .thinking ? "brain.head.profile" : "speaker.wave.2.fill"))
+                    .font(.system(size: 30))
+                    .foregroundStyle(turnState == .speaking ? Color.orange : Color.accentColor)
+            }
+
+            Text(statusText)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            if turnState == .listening {
+                Text(liveText.isEmpty ? "请说话，说完自动发送" : liveText)
+                    .font(.callout)
+                    .foregroundStyle(liveText.isEmpty ? Color.secondary : Color.primary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal, 24)
+            }
+
+            HStack(spacing: 32) {
+                if turnState == .listening {
+                    Button {
+                        finishVoiceTurn()
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if turnState == .speaking {
+                    Button {
+                        speechPlayer.stop()
+                    } label: {
+                        Text("跳过朗读")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    exitVoiceMode()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+        .background(.thinMaterial)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
+                pulseScale = 1.12
+            }
+        }
+    }
+
+    private var statusText: String {
+        switch turnState {
+        case .listening: return "在听… 说完会自动发送"
+        case .thinking: return "思考中…"
+        case .speaking: return "朗读中… 读完自动继续听"
+        case .idle: return ""
+        }
+    }
+
     private var inputBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
             PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) {
@@ -265,11 +358,10 @@ struct ConversationView: View {
             .disabled(chat.isStreaming)
 
             Button {
-                toggleVoice()
+                startVoiceMode()
             } label: {
-                Image(systemName: voice.isRecording ? "stop.circle.fill" : "mic.fill")
+                Image(systemName: "mic.fill")
                     .font(.system(size: 24))
-                    .foregroundStyle(voice.isRecording ? Color.red : Color.primary)
             }
 
             TextField("输入消息…", text: $draft, axis: .vertical)
@@ -357,26 +449,87 @@ struct ConversationView: View {
         inputFocused = true
     }
 
-    private func toggleVoice() {
-        if voice.isRecording {
-            voice.stop()
-            return
-        }
-        voiceBase = draft
+    // MARK: - 语音对话模式（回合制：听 → 发 → 答 → 朗读 → 再听）
+
+    private func startVoiceMode() {
+        voiceMode = true
+        turnState = .listening
+        liveText = ""
         Task {
             let ok = await voice.requestPermission()
             guard ok else {
                 await MainActor.run {
                     chat.errorMessage = voice.errorMessage ?? "无法使用语音识别。"
+                    exitVoiceMode()
                 }
                 return
             }
             await MainActor.run {
-                voice.start { text in
-                    draft = voiceBase.isEmpty ? text : voiceBase + " " + text
-                }
+                voice.start(onTranscript: { text in
+                    liveText = text
+                }, onSilence: {
+                    finishVoiceTurn()
+                })
             }
         }
+    }
+
+    private func finishVoiceTurn() {
+        guard voiceMode, turnState == .listening else { return }
+        let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        voice.stop()
+        guard !text.isEmpty else {
+            chat.errorMessage = "没有听到声音，点麦克风重新开始。"
+            exitVoiceMode()
+            return
+        }
+        chat.send(text: text, attachments: [], in: conversationID)
+        draft = ""
+        if chat.isStreaming {
+            turnState = .thinking
+        } else {
+            exitVoiceMode()
+        }
+    }
+
+    private func restartListening() {
+        guard voiceMode else { return }
+        turnState = .listening
+        liveText = ""
+        Task {
+            await MainActor.run {
+                voice.start(onTranscript: { text in
+                    liveText = text
+                }, onSilence: {
+                    finishVoiceTurn()
+                })
+            }
+        }
+    }
+
+    private func handleStreamStateChanged(_ newValue: String?) {
+        guard voiceMode, turnState == .thinking, newValue == nil else { return }
+        if let conv = chat.conversation(with: conversationID),
+           let last = conv.messages.last,
+           last.role == .assistant,
+           !last.content.isEmpty,
+           !last.isError {
+            let cleaned = SpeechPlayer.cleanForSpeech(last.content)
+            if !cleaned.isEmpty {
+                turnState = .speaking
+                speechPlayer.toggleSpeak(last.content, messageID: last.id)
+                return
+            }
+        }
+        restartListening()
+    }
+
+    private func exitVoiceMode() {
+        voiceMode = false
+        turnState = .idle
+        pulseScale = 1.0
+        voice.stop()
+        speechPlayer.stop()
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {

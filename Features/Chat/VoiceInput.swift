@@ -47,8 +47,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
     }
 
-    /// 开始录音转写；onTranscript 收到累计识别文本
-    func start(onTranscript: @escaping (String) -> Void) {
+    /// 开始录音转写；onTranscript 收到累计识别文本；
+    /// 说完话停顿一段时间后触发 onSilence（语音对话模式用于自动发送）
+    func start(onTranscript: @escaping (String) -> Void, onSilence: (() -> Void)? = nil) {
         errorMessage = nil
         stopRecognition()
 
@@ -67,8 +68,22 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         let inputNode = audioEngine.inputNode
         let recordingFormat = inputNode.outputFormat(forBus: 0)
+        let detector = SilenceDetector()
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             request.append(buffer)
+            guard let onSilence else { return }
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let frameLength = Int(buffer.frameLength)
+            var maxAmplitude: Float = 0
+            for index in 0..<frameLength {
+                let value = abs(channelData[index])
+                if value > maxAmplitude { maxAmplitude = value }
+            }
+            if detector.feed(amplitude: maxAmplitude) {
+                DispatchQueue.main.async {
+                    onSilence()
+                }
+            }
         }
 
         audioEngine.prepare()
@@ -107,5 +122,32 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
         audioEngine.inputNode.removeTap(onBus: 0)
         speechRecognizer = nil
+    }
+}
+
+/// 检测「说完话后的持续静音」：先说过话、再安静超过阈值时触发一次
+final class SilenceDetector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastSpeechDate = Date.distantPast
+    private var hasSpeech = false
+    private var fired = false
+    private let silenceThreshold: TimeInterval = 1.4
+    private let amplitudeThreshold: Float = 0.008
+
+    func feed(amplitude: Float) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !fired else { return false }
+        if amplitude > amplitudeThreshold {
+            hasSpeech = true
+            lastSpeechDate = Date()
+            return false
+        }
+        guard hasSpeech else { return false }
+        if Date().timeIntervalSince(lastSpeechDate) >= silenceThreshold {
+            fired = true
+            return true
+        }
+        return false
     }
 }
