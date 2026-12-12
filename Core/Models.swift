@@ -121,21 +121,27 @@ struct AppSettings: Codable {
     var temperature: Double = 0.7
     var globalSystemPrompt: String = ""
     var promptTemplates: [PromptTemplate] = []
+    var ttsEngine: String = "edge"
+    var ttsVoice: String = "zh-CN-XiaoxiaoNeural"
 
     private enum CodingKeys: String, CodingKey {
-        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice
     }
 
     init(providers: [ProviderProfile],
          activeProviderID: String,
          temperature: Double = 0.7,
          globalSystemPrompt: String = "",
-         promptTemplates: [PromptTemplate] = []) {
+         promptTemplates: [PromptTemplate] = [],
+         ttsEngine: String = "edge",
+         ttsVoice: String = "zh-CN-XiaoxiaoNeural") {
         self.providers = providers
         self.activeProviderID = activeProviderID
         self.temperature = temperature
         self.globalSystemPrompt = globalSystemPrompt
         self.promptTemplates = promptTemplates
+        self.ttsEngine = ttsEngine
+        self.ttsVoice = ttsVoice
     }
 
     init(from decoder: Decoder) throws {
@@ -145,6 +151,8 @@ struct AppSettings: Codable {
         temperature = try container.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.7
         globalSystemPrompt = try container.decodeIfPresent(String.self, forKey: .globalSystemPrompt) ?? ""
         promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates) ?? []
+        ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
+        ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
     }
 
     static func makeDefault() -> AppSettings {

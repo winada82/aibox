@@ -13,6 +13,7 @@ struct SettingsView: View {
             Form {
                 providerSection
                 parametersSection
+                voiceSection
                 systemPromptSection
                 promptTemplateSection
                 aboutSection
@@ -112,6 +113,31 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+            }
+        }
+    }
+
+    private var voiceSection: some View {
+        Section("朗读音色") {
+            Picker("引擎", selection: $settings.settings.ttsEngine) {
+                Text("神经网络·自然（需网络）").tag("edge")
+                Text("系统语音·离线").tag("system")
+            }
+            .onChange(of: settings.settings.ttsEngine) { _, _ in
+                settings.persist()
+            }
+            if settings.settings.ttsEngine == "edge" {
+                Picker("音色", selection: $settings.settings.ttsVoice) {
+                    ForEach(EdgeTTS.voiceOptions) { option in
+                        Text(option.name).tag(option.id)
+                    }
+                }
+                .onChange(of: settings.settings.ttsVoice) { _, _ in
+                    settings.persist()
+                }
+                Text("微软 Edge 神经网络音色，接近真人；网络异常时自动回退系统语音。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

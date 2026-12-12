@@ -55,6 +55,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
         errorMessage = nil
         stopRecognition()
 
+        // 录音通道：麦克风 + 外放（不走听筒）
+        let recordSession = AVAudioSession.sharedInstance()
+        try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+        try? recordSession.setActive(true)
+
         let locale = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer(locale: Locale.current)
         guard let recognizer = locale, recognizer.isAvailable else {
             errorMessage = "当前设备不支持语音识别。"
@@ -120,6 +125,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
         stopRecognition()
         isRecording = false
         errorMessage = nil
+
+        // 恢复播放通道，保证随后朗读走外放
+        let playbackSession = AVAudioSession.sharedInstance()
+        try? playbackSession.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        try? playbackSession.setActive(true)
     }
 
     /// 停止录音并短暂等待最终识别结果（按住说话松开发送用）

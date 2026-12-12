@@ -1,7 +1,8 @@
 import Foundation
 import AVFoundation
 
-/// 回复朗读：AVSpeechSynthesizer，中文语音优先
+/// 回复朗读：默认使用微软 Edge 神经网络音色（自然接近真人），
+/// 可在设置中切换为系统语音；音频统一走外放（扬声器）。
 @MainActor
 final class SpeechPlayer: NSObject, ObservableObject {
     static let shared = SpeechPlayer()
@@ -9,6 +10,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
     @Published var speakingMessageID: String?
 
     private let synthesizer = AVSpeechSynthesizer()
+    private var audioPlayer: AVAudioPlayer?
+    private var playbackGeneration = 0
 
     private override init() {
         super.init()
@@ -25,7 +28,54 @@ final class SpeechPlayer: NSObject, ObservableObject {
         let cleaned = Self.cleanForSpeech(text)
         guard !cleaned.isEmpty else { return }
 
-        let utterance = AVSpeechUtterance(string: cleaned)
+        configureAudioSessionForPlayback()
+
+        let engine = SettingsStore.shared.settings.ttsEngine
+        let voice = SettingsStore.shared.settings.ttsVoice
+
+        if engine == "edge" {
+            let generation = playbackGeneration
+            speakingMessageID = messageID
+            Task { [weak self] in
+                do {
+                    let data = try await EdgeTTS.synthesize(text: cleaned, voice: voice)
+                    guard let self, self.playbackGeneration == generation else { return }
+                    self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
+                } catch {
+                    guard let self, self.playbackGeneration == generation else { return }
+                    self.speakWithSystem(cleaned, messageID: messageID)
+                }
+            }
+        } else {
+            speakWithSystem(cleaned, messageID: messageID)
+        }
+    }
+
+    func stop() {
+        playbackGeneration += 1
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        audioPlayer?.stop()
+        audioPlayer = nil
+        speakingMessageID = nil
+    }
+
+    private func playAudioData(_ data: Data, messageID: String, fallbackText: String) {
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.prepareToPlay()
+            audioPlayer = player
+            guard speakingMessageID == messageID else { return }
+            player.play()
+        } catch {
+            speakWithSystem(fallbackText, messageID: messageID)
+        }
+    }
+
+    private func speakWithSystem(_ text: String, messageID: String) {
+        let utterance = AVSpeechUtterance(string: text)
         if let voice = AVSpeechSynthesisVoice(language: "zh-CN") {
             utterance.voice = voice
         }
@@ -34,11 +84,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
         synthesizer.speak(utterance)
     }
 
-    func stop() {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        speakingMessageID = nil
+    /// 统一走外放（扬声器），而不是听筒
+    private func configureAudioSessionForPlayback() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        try? session.setActive(true)
     }
 
     /// 去掉 Markdown 标记，让朗读更自然
@@ -68,6 +118,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
             result = regex.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "\n")
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension SpeechPlayer: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            guard self.audioPlayer === player else { return }
+            self.audioPlayer = nil
+            self.speakingMessageID = nil
+        }
     }
 }
 
