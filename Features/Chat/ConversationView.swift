@@ -23,7 +23,7 @@ struct ConversationView: View {
     @ObservedObject private var speechPlayer = SpeechPlayer.shared
     @FocusState private var inputFocused: Bool
 
-    private enum VoiceTurnState { case idle, listening, thinking, speaking }
+    private enum VoiceTurnState { case idle, listening, thinking, speaking, ready }
     @State private var voiceMode = false
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
@@ -271,7 +271,7 @@ struct ConversationView: View {
                     .fill((turnState == .speaking ? Color.orange : Color.accentColor).opacity(0.15))
                     .frame(width: 76, height: 76)
                     .scaleEffect(pulseScale)
-                Image(systemName: turnState == .listening ? "waveform" : (turnState == .thinking ? "brain.head.profile" : "speaker.wave.2.fill"))
+                Image(systemName: turnIcon)
                     .font(.system(size: 30))
                     .foregroundStyle(turnState == .speaking ? Color.orange : Color.accentColor)
             }
@@ -301,6 +301,9 @@ struct ConversationView: View {
                     .buttonStyle(.plain)
                     .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                if turnState == .ready {
+                    holdToTalkButton
+                }
                 if turnState == .speaking {
                     Button {
                         speechPlayer.stop()
@@ -311,15 +314,7 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // 按住说话：打断朗读，直接语音输入
-                    Text("按住说话")
-                        .font(.footnote)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Color.accentColor))
-                        .contentShape(Capsule())
-                        .gesture(holdToTalkGesture)
+                    holdToTalkButton
                 }
                 Button {
                     exitVoiceMode()
@@ -346,8 +341,30 @@ struct ConversationView: View {
         case .listening: return "在听… 说完会自动发送"
         case .thinking: return "思考中…"
         case .speaking: return "朗读中… 按住“按住说话”可打断"
+        case .ready: return "按住“按住说话”开始对话，松开自动发送"
         case .idle: return ""
         }
+    }
+
+    private var turnIcon: String {
+        switch turnState {
+        case .listening: return "waveform"
+        case .thinking: return "brain.head.profile"
+        case .speaking: return "speaker.wave.2.fill"
+        case .ready: return "mic.fill"
+        case .idle: return "mic.fill"
+        }
+    }
+
+    private var holdToTalkButton: some View {
+        Text("按住说话")
+            .font(.footnote)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Capsule().fill(Color.accentColor))
+            .contentShape(Capsule())
+            .gesture(holdToTalkGesture)
     }
 
     private var inputBar: some View {
@@ -470,25 +487,8 @@ struct ConversationView: View {
 
     private func startVoiceMode() {
         voiceMode = true
-        turnState = .listening
+        turnState = .ready
         liveText = ""
-        Task {
-            let ok = await voice.requestPermission()
-            guard ok else {
-                await MainActor.run {
-                    chat.errorMessage = voice.errorMessage ?? "无法使用语音识别。"
-                    exitVoiceMode()
-                }
-                return
-            }
-            await MainActor.run {
-                voice.start(onTranscript: { text in
-                    liveText = text
-                }, onSilence: {
-                    finishVoiceTurn()
-                })
-            }
-        }
     }
 
     private func finishVoiceTurn() {
@@ -511,17 +511,8 @@ struct ConversationView: View {
 
     private func restartListening() {
         guard voiceMode else { return }
-        turnState = .listening
+        turnState = .ready
         liveText = ""
-        Task {
-            await MainActor.run {
-                voice.start(onTranscript: { text in
-                    liveText = text
-                }, onSilence: {
-                    finishVoiceTurn()
-                })
-            }
-        }
     }
 
     private func handleStreamStateChanged(_ newValue: String?) {
@@ -600,7 +591,7 @@ struct ConversationView: View {
         if holdCancel {
             voice.stop()
             liveText = ""
-            if voiceMode, turnState == .speaking { restartListening() }
+            if voiceMode { turnState = .ready }
             return
         }
 
@@ -611,14 +602,14 @@ struct ConversationView: View {
             let text = (finalText.isEmpty ? liveText : finalText)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // 轻点（几乎没按住）视为进入连续语音对话模式
+            // 轻点（几乎没按住）显示“按住说话”按钮
             if tapDuration < 0.35 && text.isEmpty {
                 startVoiceMode()
                 return
             }
             guard !text.isEmpty else {
                 chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
-                if voiceMode, turnState == .speaking { restartListening() }
+                if voiceMode { turnState = .ready }
                 return
             }
 
