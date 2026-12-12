@@ -255,8 +255,8 @@ final class ChatStore: ObservableObject {
             parts.append(["type": "text", "text": message.content])
         }
         for attachment in message.attachments {
-            if let data = try? Data(contentsOf: attachment.fileURL),
-               let base64 = data.base64EncodedString(options: []) {
+            if let data = try? Data(contentsOf: attachment.fileURL) {
+               let base64 = data.base64EncodedString(options: [])
                 let mime = attachment.mimeType.isEmpty ? "image/jpeg" : attachment.mimeType
                 parts.append([
                     "type": "image_url",
