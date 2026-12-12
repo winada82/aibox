@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct SettingsView: View {
@@ -70,7 +71,7 @@ struct SettingsView: View {
             Spacer()
             if provider.id == settings.settings.activeProviderID {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Color.accentColor)
             }
             if settings.apiKey(for: provider).isEmpty {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -90,16 +91,15 @@ struct SettingsView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Slider(
-                    value: $settings.settings.temperature,
-                    in: 0...2,
-                    step: 0.1
-                ) {
-                    Text("随机性")
-                } minimumValueLabel: {
+                Slider(value: $settings.settings.temperature, in: 0...2, step: 0.1)
+                HStack {
                     Text("0")
-                } maximumValueLabel: {
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                     Text("2")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -256,3 +256,6 @@ struct ProviderEditorView: View {
         dismiss()
     }
 }
+
+
+

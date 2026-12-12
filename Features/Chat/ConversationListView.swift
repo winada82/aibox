@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct ConversationListView: View {
@@ -82,7 +83,7 @@ struct ConversationListView: View {
         HStack(spacing: 8) {
             if let provider = settings.settings.activeProvider {
                 Image(systemName: "sparkles")
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(Color.accentColor)
                 Text("\(provider.name) · \(provider.model)")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -141,3 +142,5 @@ struct RenameSheet: View {
         .presentationDetents([.medium])
     }
 }
+
+

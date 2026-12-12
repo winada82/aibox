@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @main
@@ -40,3 +41,4 @@ struct ChatTabView: View {
         }
     }
 }
+

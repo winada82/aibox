@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct ConversationView: View {
@@ -98,7 +99,7 @@ struct ConversationView: View {
         VStack(spacing: 12) {
             Image(systemName: "bubble.left.and.bubble.right.fill")
                 .font(.system(size: 42))
-                .foregroundStyle(.tint)
+                .foregroundStyle(Color.accentColor)
             Text("开始新的对话")
                 .font(.title3)
                 .fontWeight(.semibold)
@@ -159,3 +160,5 @@ struct ConversationView: View {
         }
     }
 }
+
+
