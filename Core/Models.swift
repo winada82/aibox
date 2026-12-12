@@ -79,6 +79,33 @@ struct ProviderProfile: Identifiable, Codable, Hashable {
     var name: String
     var baseURL: String
     var model: String
+    /// 从「获取模型」多选添加的模型库，聊天时可在「模型」选择中快速使用
+    var availableModels: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, model, availableModels
+    }
+
+    init(id: String = UUID().uuidString,
+         name: String,
+         baseURL: String,
+         model: String,
+         availableModels: [String] = []) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.model = model
+        self.availableModels = availableModels
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        baseURL = try container.decode(String.self, forKey: .baseURL)
+        model = try container.decode(String.self, forKey: .model)
+        availableModels = try container.decodeIfPresent([String].self, forKey: .availableModels) ?? []
+    }
 }
 
 struct AppSettings: Codable {

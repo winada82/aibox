@@ -60,7 +60,9 @@ struct SettingsView: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(provider.name)
-                Text(provider.model)
+                Text(provider.availableModels.isEmpty
+                     ? provider.model
+                     : "\(provider.model) · 模型库 \(provider.availableModels.count) 个")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(provider.baseURL)
@@ -146,6 +148,8 @@ struct ProviderEditorView: View {
     @State private var fetchedModels: [String] = []
     @State private var fetchError: String?
     @State private var modelFilter = ""
+    @State private var selectedModels: Set<String> = []
+    @State private var availableModels: [String] = []
 
     init(mode: Mode) {
         self.mode = mode
@@ -153,10 +157,12 @@ struct ProviderEditorView: View {
             _name = State(initialValue: profile.name)
             _baseURL = State(initialValue: profile.baseURL)
             _model = State(initialValue: profile.model)
+            _availableModels = State(initialValue: profile.availableModels)
         } else {
             _name = State(initialValue: "")
             _baseURL = State(initialValue: "")
             _model = State(initialValue: "")
+            _availableModels = State(initialValue: [])
         }
     }
 
@@ -234,7 +240,7 @@ struct ProviderEditorView: View {
                     }
 
                     if !fetchedModels.isEmpty {
-                        Text("共 \(fetchedModels.count) 个模型 · 点击选择")
+                        Text("共 \(fetchedModels.count) 个模型 · 点按可多选")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -244,16 +250,19 @@ struct ProviderEditorView: View {
 
                         ForEach(filteredModels, id: \.self) { option in
                             Button {
-                                model = option
+                                toggleSelection(option)
                             } label: {
                                 HStack {
                                     Text(option)
                                         .font(.callout)
                                         .lineLimit(1)
                                     Spacer()
-                                    if option == model {
-                                        Image(systemName: "checkmark")
+                                    if selectedModels.contains(option) {
+                                        Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(Color.accentColor)
+                                    } else {
+                                        Image(systemName: "circle")
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                             }
@@ -265,11 +274,64 @@ struct ProviderEditorView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+
+                        if !selectedModels.isEmpty {
+                            HStack {
+                                Text("已选 \(selectedModels.count) 个")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("添加到模型库") {
+                                    addSelectedToLibrary()
+                                }
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                Button("设为默认") {
+                                    if let first = selectedModels.sorted().first {
+                                        model = first
+                                    }
+                                }
+                                .font(.caption)
+                                Button("清空") {
+                                    selectedModels = []
+                                }
+                                .font(.caption)
+                            }
+                        }
                     }
 
-                    Text("点击「获取模型」会请求 /models；也可以手动填写模型名称。")
+                    Text("点击「获取模型」会请求 /models，点按可多选；也可以手动填写模型名称。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("模型库（\(availableModels.count)）") {
+                    if availableModels.isEmpty {
+                        Text("还没有模型。可在上方获取模型后多选添加。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(availableModels, id: \.self) { option in
+                            HStack {
+                                Text(option)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                Spacer()
+                                if option == model {
+                                    Text("默认")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Button {
+                                    removeAvailableModel(option)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
                 }
 
                 Section {
@@ -313,7 +375,27 @@ struct ProviderEditorView: View {
         fetchError = nil
         fetchedModels = []
         modelFilter = ""
+        selectedModels = []
         Task { await loadModels() }
+    }
+
+    private func toggleSelection(_ option: String) {
+        if selectedModels.contains(option) {
+            selectedModels.remove(option)
+        } else {
+            selectedModels.insert(option)
+        }
+    }
+
+    private func addSelectedToLibrary() {
+        for option in selectedModels.sorted() where !availableModels.contains(option) {
+            availableModels.append(option)
+        }
+        selectedModels = []
+    }
+
+    private func removeAvailableModel(_ option: String) {
+        availableModels.removeAll { $0 == option }
     }
 
     @MainActor
@@ -348,11 +430,12 @@ struct ProviderEditorView: View {
                 id: existing.id,
                 name: trimmedName,
                 baseURL: trimmedBase,
-                model: trimmedModel
+                model: trimmedModel,
+                availableModels: availableModels
             )
             settings.updateProvider(updated, newAPIKey: apiKey)
         } else {
-            let profile = ProviderProfile(name: trimmedName, baseURL: trimmedBase, model: trimmedModel)
+            let profile = ProviderProfile(name: trimmedName, baseURL: trimmedBase, model: trimmedModel, availableModels: availableModels)
             settings.addProvider(profile, apiKey: apiKey)
         }
         dismiss()

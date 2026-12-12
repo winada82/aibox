@@ -53,6 +53,32 @@ struct ModelPickerSheet: View {
                     }
                 }
 
+                if let provider, !provider.availableModels.isEmpty {
+                    Section("模型库") {
+                        Text("来自服务商设置里多选添加的模型。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(provider.availableModels, id: \.self) { option in
+                            Button {
+                                chat.setModel(option, for: conversationID)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(option)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if option == currentModel {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 Section("获取模型列表") {
                     Button {
                         fetchModels()
