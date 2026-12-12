@@ -582,31 +582,38 @@ struct ConversationView: View {
         guard isHolding else { return }
         let duration = Date().timeIntervalSince(holdStartDate)
         isHolding = false
-        voice.stop()
 
         if holdCancel {
+            voice.stop()
             liveText = ""
             return
         }
-        let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 轻点（几乎没按住）视为进入连续语音对话模式
-        if duration < 0.35 && text.isEmpty {
-            startVoiceMode()
-            return
-        }
-        guard !text.isEmpty else {
-            chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
-            return
-        }
+        let tapDuration = duration
+        Task {
+            // 等待最终识别结果，确保松开手指后发送完整文本
+            let finalText = await voice.stopAndWaitFinal()
+            let text = (finalText.isEmpty ? liveText : finalText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        chat.send(text: text, attachments: [], in: conversationID)
-        draft = ""
-        liveText = ""
-        // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
-        if chat.isStreaming {
-            voiceMode = true
-            turnState = .thinking
+            // 轻点（几乎没按住）视为进入连续语音对话模式
+            if tapDuration < 0.35 && text.isEmpty {
+                startVoiceMode()
+                return
+            }
+            guard !text.isEmpty else {
+                chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
+                return
+            }
+
+            chat.send(text: text, attachments: [], in: conversationID)
+            draft = ""
+            liveText = ""
+            // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
+            if chat.isStreaming {
+                voiceMode = true
+                turnState = .thinking
+            }
         }
     }
 

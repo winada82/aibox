@@ -14,6 +14,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var onTranscript: ((String) -> Void)?
+    private var finalText = ""
+    private var finalContinuation: CheckedContinuation<Void, Never>?
 
     /// 申请麦克风与语音识别权限
     func requestPermission() async -> Bool {
@@ -98,8 +100,16 @@ final class VoiceInputManager: NSObject, ObservableObject {
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, _ in
             guard let self, let result else { return }
             let text = result.bestTranscription.formattedString
+            let isFinal = result.isFinal
             Task { @MainActor in
                 self.onTranscript?(text)
+                if isFinal {
+                    self.finalText = text
+                    if let continuation = self.finalContinuation {
+                        self.finalContinuation = nil
+                        continuation.resume()
+                    }
+                }
             }
         }
         isRecording = true
@@ -110,6 +120,28 @@ final class VoiceInputManager: NSObject, ObservableObject {
         stopRecognition()
         isRecording = false
         errorMessage = nil
+    }
+
+    /// 停止录音并短暂等待最终识别结果（按住说话松开发送用）
+    func stopAndWaitFinal(timeout: TimeInterval = 1.2) async -> String {
+        finalText = ""
+        recognitionRequest?.endAudio()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            finalContinuation = continuation
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                Task { @MainActor in
+                    guard let self, let pending = self.finalContinuation else { return }
+                    self.finalContinuation = nil
+                    pending.resume()
+                }
+            }
+        }
+        finalContinuation = nil
+        let text = finalText
+        stopRecognition()
+        isRecording = false
+        errorMessage = nil
+        return text
     }
 
     private func stopRecognition() {
