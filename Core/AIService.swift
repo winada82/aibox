@@ -1,0 +1,118 @@
+import Foundation
+
+enum AIServiceError: LocalizedError {
+    case invalidURL(String)
+    case http(Int, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw):
+            return "接口地址无效：\(raw)"
+        case .http(let code, let message):
+            return message.isEmpty ? "服务器返回 HTTP \(code)" : "HTTP \(code)：\(message)"
+        }
+    }
+}
+
+struct ChatPayload {
+    struct Message {
+        let role: String
+        let content: String
+    }
+    let model: String
+    let messages: [Message]
+    let temperature: Double
+}
+
+/// OpenAI 兼容协议的聊天补全客户端，支持 SSE 流式输出。
+/// 覆盖 OpenAI、DeepSeek、Kimi、智谱、SiliconFlow、OpenRouter、Ollama 等。
+enum AIService {
+
+    static func completionsURL(baseURL: String) throws -> URL {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty,
+              let url = URL(string: base + "/chat/completions"),
+              url.scheme != nil else {
+            throw AIServiceError.invalidURL(baseURL)
+        }
+        return url
+    }
+
+    static func streamChat(url: URL, apiKey: String, payload: ChatPayload) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 120
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+
+            let body: [String: Any] = [
+                "model": payload.model,
+                "messages": payload.messages.map { ["role": $0.role, "content": $0.content] },
+                "temperature": payload.temperature,
+                "stream": true
+            ]
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+            let task = Task {
+                do {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw AIServiceError.http(0, "无效的服务器响应")
+                    }
+                    if http.statusCode != 200 {
+                        var bodyText = ""
+                        for try await line in bytes.lines {
+                            bodyText += line
+                            if bodyText.count > 600 { break }
+                        }
+                        throw AIServiceError.http(http.statusCode, errorMessage(from: bodyText))
+                    }
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        guard trimmed.hasPrefix("data:") else { continue }
+                        let json = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        if json == "[DONE]" { break }
+                        if let delta = extractDelta(from: json), !delta.isEmpty {
+                            continuation.yield(delta)
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private static func extractDelta(from json: String) -> String? {
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = object["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let delta = first["delta"] as? [String: Any],
+              let content = delta["content"] as? String else {
+            return nil
+        }
+        return content
+    }
+
+    private static func errorMessage(from body: String) -> String {
+        if let data = body.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = object["error"] as? [String: Any],
+           let message = error["message"] as? String, !message.isEmpty {
+            return message
+        }
+        return String(body.prefix(200))
+    }
+}

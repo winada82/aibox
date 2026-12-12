@@ -1,0 +1,258 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var settings: SettingsStore
+    @State private var showingAdd = false
+    @State private var editingProvider: ProviderProfile?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                providerSection
+                parametersSection
+                systemPromptSection
+                aboutSection
+            }
+            .navigationTitle("设置")
+            .sheet(isPresented: $showingAdd) {
+                ProviderEditorView(mode: .add)
+            }
+            .sheet(item: $editingProvider) { provider in
+                ProviderEditorView(mode: .edit(provider))
+            }
+        }
+    }
+
+    private var providerSection: some View {
+        Section("服务商") {
+            ForEach(settings.settings.providers) { provider in
+                Button {
+                    settings.setActive(provider.id)
+                } label: {
+                    providerRow(provider)
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        settings.deleteProvider(provider.id)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    Button {
+                        editingProvider = provider
+                    } label: {
+                        Label("编辑", systemImage: "pencil")
+                    }
+                    .tint(.blue)
+                }
+            }
+
+            Button {
+                showingAdd = true
+            } label: {
+                Label("添加服务商", systemImage: "plus")
+            }
+        }
+    }
+
+    private func providerRow(_ provider: ProviderProfile) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(provider.name)
+                Text(provider.model)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(provider.baseURL)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if provider.id == settings.settings.activeProviderID {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.tint)
+            }
+            if settings.apiKey(for: provider).isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var parametersSection: some View {
+        Section("对话参数") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Temperature（随机性）")
+                    Spacer()
+                    Text(String(format: "%.1f", settings.settings.temperature))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Slider(
+                    value: $settings.settings.temperature,
+                    in: 0...2,
+                    step: 0.1
+                ) {
+                    Text("随机性")
+                } minimumValueLabel: {
+                    Text("0")
+                } maximumValueLabel: {
+                    Text("2")
+                }
+            }
+        }
+    }
+
+    private var systemPromptSection: some View {
+        Section("系统提示词") {
+            TextField("例如：你是一个简洁、专业的中文助手", text: $settings.settings.globalSystemPrompt, axis: .vertical)
+                .lineLimit(2...6)
+            Text("会作为每次请求的 system prompt 发送。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var aboutSection: some View {
+        Section("关于") {
+            Text("API Key 存放在 iOS 钥匙串中，对话与设置保存在本机。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("协议：OpenAI 兼容的 /chat/completions，响应以 SSE 流式返回。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct ProviderEditorView: View {
+    enum Mode {
+        case add
+        case edit(ProviderProfile)
+    }
+
+    let mode: Mode
+
+    @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var baseURL: String
+    @State private var model: String
+    @State private var apiKey = ""
+
+    init(mode: Mode) {
+        self.mode = mode
+        if case .edit(let profile) = mode {
+            _name = State(initialValue: profile.name)
+            _baseURL = State(initialValue: profile.baseURL)
+            _model = State(initialValue: profile.model)
+        } else {
+            _name = State(initialValue: "")
+            _baseURL = State(initialValue: "")
+            _model = State(initialValue: "")
+        }
+    }
+
+    private var isAdd: Bool {
+        if case .add = mode { return true }
+        return false
+    }
+
+    private var existing: ProviderProfile? {
+        if case .edit(let profile) = mode { return profile }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if isAdd {
+                    Section("快速选择") {
+                        ForEach(providerPresets) { preset in
+                            Button {
+                                applyPreset(preset)
+                            } label: {
+                                HStack {
+                                    Text(preset.name)
+                                    Spacer()
+                                    Text(preset.model)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("基本信息") {
+                    TextField("名称", text: $name)
+                    TextField("接口地址（Base URL）", text: $baseURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("模型名称", text: $model)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section("API Key") {
+                    SecureField(isAdd ? "粘贴 API Key" : "留空则保持不变", text: $apiKey)
+                    Text("Key 会保存到钥匙串，不会写进项目文件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Text("任何 OpenAI 兼容接口都可使用：OpenAI、DeepSeek、Kimi、智谱、SiliconFlow、OpenRouter、Ollama 等。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(isAdd ? "添加服务商" : "编辑服务商")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(
+                            name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                }
+            }
+        }
+    }
+
+    private func applyPreset(_ preset: ProviderPreset) {
+        name = preset.name
+        baseURL = preset.baseURL
+        model = preset.model
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let existing {
+            let updated = ProviderProfile(
+                id: existing.id,
+                name: trimmedName,
+                baseURL: trimmedBase,
+                model: trimmedModel
+            )
+            settings.updateProvider(updated, newAPIKey: apiKey)
+        } else {
+            let profile = ProviderProfile(name: trimmedName, baseURL: trimmedBase, model: trimmedModel)
+            settings.addProvider(profile, apiKey: apiKey)
+        }
+        dismiss()
+    }
+}
