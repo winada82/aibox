@@ -33,3 +33,4 @@ targets:
           - UIInterfaceOrientationPortrait
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        NSCameraUsageDescription: "AiBox 需要相机权限，用于在对话中拍照发送图片。"

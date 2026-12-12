@@ -14,6 +14,7 @@ struct ConversationView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var isLoadingImages = false
     @State private var showModelPicker = false
+    @State private var showCamera = false
     @FocusState private var inputFocused: Bool
 
     private var conversation: Conversation? {
@@ -68,6 +69,21 @@ struct ConversationView: View {
         }
         .sheet(isPresented: $showModelPicker) {
             ModelPickerSheet(conversationID: conversationID)
+        }
+        .sheet(isPresented: $showCamera) {
+            CameraPicker { data in
+                Task { @MainActor in
+                    guard pendingAttachments.count < 6 else {
+                        chat.errorMessage = "一个对话最多 6 张图片。"
+                        return
+                    }
+                    if let attachment = chat.createAttachment(from: data) {
+                        pendingAttachments.append(attachment)
+                    } else {
+                        chat.errorMessage = "照片处理失败，请重试。"
+                    }
+                }
+            }
         }
         .onChange(of: pickerItems) { _, items in
             handlePickerChange(items)
@@ -192,6 +208,15 @@ struct ConversationView: View {
                     .font(.system(size: 26))
             }
             .disabled(chat.isStreaming || pendingAttachments.count >= 6 || isLoadingImages)
+
+            Button {
+                showCamera = true
+            } label: {
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 24))
+            }
+            .disabled(chat.isStreaming || pendingAttachments.count >= 6)
+            .padding(.leading, 2)
 
             TextField("输入消息…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
