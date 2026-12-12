@@ -143,7 +143,7 @@ struct ConversationView: View {
             handleStreamStateChanged(newValue)
         }
         .onChange(of: speechPlayer.speakingMessageID) { _, newValue in
-            if voiceMode, turnState == .speaking, newValue == nil {
+            if voiceMode, turnState == .speaking, newValue == nil, !isHolding {
                 restartListening()
             }
         }
@@ -310,6 +310,16 @@ struct ConversationView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+
+                    // 按住说话：打断朗读，直接语音输入
+                    Text("按住说话")
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.accentColor))
+                        .contentShape(Capsule())
+                        .gesture(holdToTalkGesture)
                 }
                 Button {
                     exitVoiceMode()
@@ -335,7 +345,7 @@ struct ConversationView: View {
         switch turnState {
         case .listening: return "在听… 说完会自动发送"
         case .thinking: return "思考中…"
-        case .speaking: return "朗读中… 读完自动继续听"
+        case .speaking: return "朗读中… 按住“按住说话”可打断"
         case .idle: return ""
         }
     }
@@ -561,6 +571,10 @@ struct ConversationView: View {
 
     private func startHoldRecording() {
         liveText = ""
+        // 朗读中按住按钮：立即打断朗读
+        if speechPlayer.speakingMessageID != nil {
+            speechPlayer.stop()
+        }
         Task {
             let ok = await voice.requestPermission()
             guard ok else {
@@ -586,6 +600,7 @@ struct ConversationView: View {
         if holdCancel {
             voice.stop()
             liveText = ""
+            if voiceMode, turnState == .speaking { restartListening() }
             return
         }
 
@@ -603,6 +618,7 @@ struct ConversationView: View {
             }
             guard !text.isEmpty else {
                 chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
+                if voiceMode, turnState == .speaking { restartListening() }
                 return
             }
 
