@@ -275,12 +275,17 @@ struct MessageBubble: View {
                     .background(Color.primary.opacity(0.06))
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                 } else {
-                    Group {
-                        if message.role == .assistant {
-                            MarkdownText(text: message.content)
-                        } else {
-                            Text(message.content)
-                                .textSelection(.enabled)
+                    VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
+                        if !message.attachments.isEmpty {
+                            ImageGrid(attachments: message.attachments)
+                        }
+                        Group {
+                            if message.role == .assistant {
+                                MarkdownText(text: message.content)
+                            } else {
+                                Text(message.content)
+                                    .textSelection(.enabled)
+                            }
                         }
                     }
                     .padding(12)
@@ -305,5 +310,43 @@ struct MessageBubble: View {
                 Label("复制", systemImage: "doc.on.doc")
             }
         }
+    }
+}
+
+// MARK: - 图片附件展示
+
+struct ImageGrid: View {
+    let attachments: [ChatAttachment]
+
+    private let columns = [GridItem(.adaptive(minimum: 90, maximum: 140), spacing: 6)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 6) {
+            ForEach(attachments) { attachment in
+                ThumbnailView(attachment: attachment)
+            }
+        }
+    }
+}
+
+struct ThumbnailView: View {
+    let attachment: ChatAttachment
+
+    var body: some View {
+        Group {
+            if let image = UIImage(contentsOfFile: attachment.fileURL.path) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.primary.opacity(0.08)
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 96, height: 96)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

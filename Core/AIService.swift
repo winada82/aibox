@@ -17,7 +17,7 @@ enum AIServiceError: LocalizedError {
 struct ChatPayload {
     struct Message {
         let role: String
-        let content: String
+        let content: Any
     }
     let model: String
     let messages: [Message]
@@ -181,4 +181,5 @@ enum AIService {
         return String(body.prefix(200))
     }
 }
+
 

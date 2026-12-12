@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class ChatStore: ObservableObject {
@@ -17,6 +18,38 @@ final class ChatStore: ObservableObject {
             .appendingPathComponent("AiBox", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("chats.json")
+    }
+
+    private var imagesDirectory: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AiBox", isDirectory: true)
+            .appendingPathComponent("images", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @discardableResult
+    func createAttachment(from data: Data) -> ChatAttachment? {
+        guard let image = UIImage(data: data) else { return nil }
+        let resized = downscale(image, maxDimension: 1280)
+        guard let jpeg = resized.jpegData(compressionQuality: 0.82) else { return nil }
+        let attachment = ChatAttachment(fileName: UUID().uuidString + ".jpg")
+        try? jpeg.write(to: attachment.fileURL, options: .atomic)
+        return attachment
+    }
+
+    private func downscale(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxDimension, longest > 0 else { return image }
+        let scale = maxDimension / longest
+        let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: newSize))
+        }
     }
 
     init() {
@@ -90,9 +123,9 @@ final class ChatStore: ObservableObject {
 
     // MARK: - 发送与流式生成
 
-    func send(text: String, in conversationID: String) {
+    func send(text: String, attachments: [ChatAttachment], in conversationID: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStreaming else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty, !isStreaming else { return }
         guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         guard let provider = SettingsStore.shared.settings.activeProvider else {
             errorMessage = "还没有配置服务商，请先到「设置」添加一个。"
@@ -100,9 +133,10 @@ final class ChatStore: ObservableObject {
         }
         let apiKey = SettingsStore.shared.apiKey(for: provider)
 
-        conversations[idx].messages.append(ChatMessage(role: .user, content: trimmed))
+        conversations[idx].messages.append(ChatMessage(role: .user, content: trimmed, attachments: attachments))
         if conversations[idx].title == "新对话" {
-            conversations[idx].title = String(trimmed.prefix(24))
+            let titleSource = trimmed.isEmpty ? "图片对话" : trimmed
+            conversations[idx].title = String(titleSource.prefix(24))
         }
         let assistantID = UUID().uuidString
         conversations[idx].messages.append(ChatMessage(id: assistantID, role: .assistant, content: ""))
@@ -203,14 +237,50 @@ final class ChatStore: ObservableObject {
         if !effectiveSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(ChatPayload.Message(role: "system", content: effectiveSystem))
         }
-        for message in conversation.messages where !message.isError && !message.content.isEmpty {
-            messages.append(ChatPayload.Message(role: message.role.rawValue, content: message.content))
+        for message in conversation.messages where !message.isError && (!message.content.isEmpty || !message.attachments.isEmpty) {
+            messages.append(ChatPayload.Message(role: message.role.rawValue, content: contentFor(message)))
         }
+        let model = conversation.modelOverride?.isEmpty == false ? conversation.modelOverride! : provider.model
         return ChatPayload(
-            model: provider.model,
+            model: model,
             messages: messages,
             temperature: SettingsStore.shared.settings.temperature
         )
+    }
+
+    private func contentFor(_ message: ChatMessage) -> Any {
+        guard !message.attachments.isEmpty else { return message.content }
+        var parts: [[String: Any]] = []
+        if !message.content.isEmpty {
+            parts.append(["type": "text", "text": message.content])
+        }
+        for attachment in message.attachments {
+            if let data = try? Data(contentsOf: attachment.fileURL),
+               let base64 = data.base64EncodedString(options: []) {
+                let mime = attachment.mimeType.isEmpty ? "image/jpeg" : attachment.mimeType
+                parts.append([
+                    "type": "image_url",
+                    "image_url": ["url": "data:\(mime);base64,\(base64)"]
+                ])
+            }
+        }
+        return parts
+    }
+
+    func activeModel(for conversationID: String) -> String {
+        guard let provider = SettingsStore.shared.settings.activeProvider else { return "未配置" }
+        if let conv = conversation(with: conversationID),
+           let override = conv.modelOverride, !override.isEmpty {
+            return override
+        }
+        return provider.model
+    }
+
+    func setModel(_ model: String?, for conversationID: String) {
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversations[idx].modelOverride = (trimmed?.isEmpty == false) ? trimmed : nil
+        scheduleSave()
     }
 
     private func updateMessage(_ conversationID: String, _ messageID: String, _ mutate: (inout ChatMessage) -> Void) {
@@ -220,4 +290,5 @@ final class ChatStore: ObservableObject {
         conversations[cIdx].updatedAt = Date()
     }
 }
+
 

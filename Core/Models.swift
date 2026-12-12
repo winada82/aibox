@@ -8,12 +8,54 @@ enum MessageRole: String, Codable {
     case assistant
 }
 
+struct ChatAttachment: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var fileName: String
+    var mimeType: String = "image/jpeg"
+
+    var fileURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AiBox", isDirectory: true)
+            .appendingPathComponent("images", isDirectory: true)
+        return dir.appendingPathComponent(fileName)
+    }
+}
+
 struct ChatMessage: Identifiable, Codable, Hashable {
     var id: String = UUID().uuidString
     var role: MessageRole
     var content: String
+    var attachments: [ChatAttachment] = []
     var createdAt: Date = Date()
     var isError: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, content, attachments, createdAt, isError
+    }
+
+    init(id: String = UUID().uuidString,
+         role: MessageRole,
+         content: String,
+         attachments: [ChatAttachment] = [],
+         createdAt: Date = Date(),
+         isError: Bool = false) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.attachments = attachments
+        self.createdAt = createdAt
+        self.isError = isError
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        role = try container.decode(MessageRole.self, forKey: .role)
+        content = try container.decode(String.self, forKey: .content)
+        attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        isError = try container.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+    }
 }
 
 struct Conversation: Identifiable, Codable, Hashable {
@@ -22,6 +64,7 @@ struct Conversation: Identifiable, Codable, Hashable {
     var messages: [ChatMessage] = []
     var systemPrompt: String = ""
     var createdAt: Date = Date()
+    var modelOverride: String? = nil
     var updatedAt: Date = Date()
 
     static func fresh() -> Conversation {
