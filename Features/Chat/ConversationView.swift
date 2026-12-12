@@ -53,7 +53,7 @@ struct ConversationView: View {
             if isHolding {
                 holdRecordingPanel
                 Divider()
-            } else if !pendingAttachments.isEmpty && !voiceMode {
+            } else if !pendingAttachments.isEmpty {
                 attachmentPreviewBar
                 Divider()
             }
@@ -299,7 +299,7 @@ struct ConversationView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
-                    .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
                 }
                 if turnState == .ready {
                     holdToTalkButton
@@ -315,6 +315,25 @@ struct ConversationView: View {
                     .buttonStyle(.plain)
 
                     holdToTalkButton
+                }
+                if turnState == .ready || turnState == .speaking {
+                    PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(pendingAttachments.count >= 6 || isLoadingImages)
+
+                    Button {
+                        showCamera = true
+                    } label: {
+                        Image(systemName: "camera.fill")
+                            .font(.system(size: 20))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(pendingAttachments.count >= 6)
                 }
                 Button {
                     exitVoiceMode()
@@ -495,13 +514,15 @@ struct ConversationView: View {
         guard voiceMode, turnState == .listening else { return }
         let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
         voice.stop()
-        guard !text.isEmpty else {
+        let attachments = pendingAttachments
+        guard !text.isEmpty || !attachments.isEmpty else {
             chat.errorMessage = "没有听到声音，点麦克风重新开始。"
             exitVoiceMode()
             return
         }
-        chat.send(text: text, attachments: [], in: conversationID)
+        chat.send(text: text, attachments: attachments, in: conversationID)
         draft = ""
+        pendingAttachments = []
         if chat.isStreaming {
             turnState = .thinking
         } else {
@@ -607,14 +628,16 @@ struct ConversationView: View {
                 startVoiceMode()
                 return
             }
-            guard !text.isEmpty else {
+            let attachments = pendingAttachments
+            guard !text.isEmpty || !attachments.isEmpty else {
                 chat.errorMessage = "没有听到声音，按住麦克风按钮说话。"
                 if voiceMode { turnState = .ready }
                 return
             }
 
-            chat.send(text: text, attachments: [], in: conversationID)
+            chat.send(text: text, attachments: attachments, in: conversationID)
             draft = ""
+            pendingAttachments = []
             liveText = ""
             // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
             if chat.isStreaming {
