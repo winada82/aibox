@@ -4,7 +4,7 @@ import SwiftUI
 struct ConversationListView: View {
     @EnvironmentObject private var chat: ChatStore
     @EnvironmentObject private var settings: SettingsStore
-    @Binding var path: [String]
+    @Binding var path: [AppRoute]
 
     @State private var renameTarget: Conversation?
 
@@ -12,7 +12,7 @@ struct ConversationListView: View {
         List {
             ForEach(chat.conversations) { conversation in
                 Button {
-                    path.append(conversation.id)
+                    path.append(.conversation(conversation.id))
                 } label: {
                     row(conversation)
                 }
@@ -35,10 +35,17 @@ struct ConversationListView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("对话")
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    path.append(.settings)
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     let conversation = chat.createConversation()
-                    path.append(conversation.id)
+                    path.append(.conversation(conversation.id))
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }

@@ -14,29 +14,24 @@ struct AiBoxApp: App {
     }
 }
 
-struct RootView: View {
-    var body: some View {
-        TabView {
-            ChatTabView()
-                .tabItem {
-                    Label("对话", systemImage: "bubble.left.and.bubble.right")
-                }
-            SettingsView()
-                .tabItem {
-                    Label("设置", systemImage: "gearshape")
-                }
-        }
-    }
+enum AppRoute: Hashable {
+    case conversation(String)
+    case settings
 }
 
-struct ChatTabView: View {
-    @State private var path: [String] = []
+struct RootView: View {
+    @State private var path: [AppRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             ConversationListView(path: $path)
-                .navigationDestination(for: String.self) { conversationID in
-                    ConversationView(conversationID: conversationID)
+                .navigationDestination(for: AppRoute.self) { route in
+                    switch route {
+                    case .conversation(let conversationID):
+                        ConversationView(conversationID: conversationID)
+                    case .settings:
+                        SettingsView()
+                    }
                 }
         }
     }

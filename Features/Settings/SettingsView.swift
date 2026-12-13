@@ -9,28 +9,26 @@ struct SettingsView: View {
     @State private var showingTemplateAdd = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                providerSection
-                parametersSection
-                voiceSection
-                systemPromptSection
-                promptTemplateSection
-                aboutSection
-            }
-            .navigationTitle("设置")
-            .sheet(isPresented: $showingAdd) {
-                ProviderEditorView(mode: .add)
-            }
-            .sheet(item: $editingProvider) { provider in
-                ProviderEditorView(mode: .edit(provider))
-            }
-            .sheet(item: $editingTemplate) { template in
-                PromptTemplateEditorView(template: template)
-            }
-            .sheet(isPresented: $showingTemplateAdd) {
-                PromptTemplateEditorView(template: nil)
-            }
+        Form {
+            providerSection
+            parametersSection
+            voiceSection
+            systemPromptSection
+            promptTemplateSection
+            aboutSection
+        }
+        .navigationTitle("设置")
+        .sheet(isPresented: $showingAdd) {
+            ProviderEditorView(mode: .add)
+        }
+        .sheet(item: $editingProvider) { provider in
+            ProviderEditorView(mode: .edit(provider))
+        }
+        .sheet(item: $editingTemplate) { template in
+            PromptTemplateEditorView(template: template)
+        }
+        .sheet(isPresented: $showingTemplateAdd) {
+            PromptTemplateEditorView(template: nil)
         }
     }
 
