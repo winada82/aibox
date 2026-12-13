@@ -143,8 +143,7 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive data: Data,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+                    didReceive data: Data) {
         buffer.append(data)
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<nl)
@@ -155,7 +154,6 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
                   let wav = Data(base64Encoded: b64), wav.count > 44 else { continue }
             onChunk?(wav)
         }
-        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
