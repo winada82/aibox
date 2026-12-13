@@ -10,6 +10,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     @Published var errorMessage: String?
 
     private let audioEngine = AVAudioEngine()
+    private var tapInstalled = false
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -74,8 +75,24 @@ final class VoiceInputManager: NSObject, ObservableObject {
         recognitionRequest = request
 
         let inputNode = audioEngine.inputNode
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
+        // 录音路由可能尚未就绪（例如刚结束朗读、会话正在切换），此时
+        // outputFormat 会返回全 0 的格式，installTap 遇到非法格式会直接抛
+        // OC 异常闪退。先校验，非法时重新激活会话再试一次。
+        var recordingFormat = inputNode.outputFormat(forBus: 0)
+        if recordingFormat.sampleRate <= 0 || recordingFormat.channelCount <= 0 {
+            try? recordSession.setActive(false)
+            try? recordSession.setActive(true)
+            recordingFormat = inputNode.outputFormat(forBus: 0)
+        }
+        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+            errorMessage = "麦克风初始化失败，请稍后再试。"
+            return
+        }
         let detector = SilenceDetector()
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             request.append(buffer)
             guard let onSilence else { return }
@@ -92,12 +109,16 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 }
             }
         }
+        tapInstalled = true
 
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
+            if tapInstalled {
+                inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
             errorMessage = "录音启动失败：\(error.localizedDescription)"
             return
         }
@@ -162,7 +183,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
         if audioEngine.isRunning {
             audioEngine.stop()
         }
-        audioEngine.inputNode.removeTap(onBus: 0)
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         speechRecognizer = nil
     }
 }
