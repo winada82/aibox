@@ -155,6 +155,13 @@ struct ModelPickerSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .onAppear {
+                // 模型库为空时自动拉取一次服务端 /models，打开即能切换
+                if let provider, provider.availableModels.isEmpty,
+                   fetchedModels.isEmpty, !fetching {
+                    fetchModels()
+                }
+            }
         }
     }
 

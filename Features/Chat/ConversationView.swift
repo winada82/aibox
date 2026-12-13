@@ -162,12 +162,21 @@ struct ConversationView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             if let provider {
-                Image(systemName: "sparkles")
-                    .foregroundStyle(Color.accentColor)
-                Text("\(provider.name) · \(currentModel)")
+                Button {
+                    showModelPicker = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(Color.accentColor)
+                        Text("\(provider.name) · \(currentModel)")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                }
+                .buttonStyle(.plain)
                 if settings.apiKey(for: provider).isEmpty {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
