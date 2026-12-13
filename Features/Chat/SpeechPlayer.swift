@@ -1,8 +1,8 @@
 import Foundation
 import AVFoundation
 
-/// 回复朗读：支持三种引擎——微软 Edge 神经网络音色（免费）、
-/// 自部署 CosyVoice2 服务（音质接近豆包）、系统语音（离线）；
+/// 回复朗读：支持四种引擎——微软 Edge 神经网络音色（免费）、
+/// 自部署 CosyVoice2 服务（音质接近豆包）、自部署 Qwen3-TTS 服务、系统语音（离线）；
 /// 音频统一走外放（扬声器）。
 @MainActor
 final class SpeechPlayer: NSObject, ObservableObject {
@@ -53,10 +53,15 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     self.speakWithSystem(cleaned, messageID: messageID)
                 }
             }
-        } else if engine == "cosyvoice" {
-            let saved = SettingsStore.shared.settings.ttsServerURL
+        } else if engine == "cosyvoice" || engine == "qwen3" {
+            let isQwen = engine == "qwen3"
+            let saved = (isQwen
+                         ? SettingsStore.shared.settings.ttsServerURLQwen
+                         : SettingsStore.shared.settings.ttsServerURL)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let serverURL = saved.isEmpty ? CosyVoiceTTS.defaultServerURL : saved
+            let serverURL = saved.isEmpty
+                ? (isQwen ? QwenTTS.defaultServerURL : CosyVoiceTTS.defaultServerURL)
+                : saved
             let cosyVoice = SettingsStore.shared.settings.ttsVoice
             let generation = playbackGeneration
             speakingMessageID = messageID
@@ -65,13 +70,20 @@ final class SpeechPlayer: NSObject, ObservableObject {
             pendingChunks.removeAll()
             ttsTask = Task { [weak self] in
                 do {
-                    try await CosyVoiceTTS.synthesizeStream(
-                        text: cleaned, serverURL: serverURL, voice: cosyVoice,
-                        onChunk: { [weak self] data in
-                            Task { @MainActor in
-                                self?.enqueueChunk(data, generation: generation)
-                            }
-                        })
+                    let chunkHandler: (Data) -> Void = { [weak self] data in
+                        Task { @MainActor in
+                            self?.enqueueChunk(data, generation: generation)
+                        }
+                    }
+                    if isQwen {
+                        try await QwenTTS.synthesizeStream(
+                            text: cleaned, serverURL: serverURL, voice: cosyVoice,
+                            onChunk: chunkHandler)
+                    } else {
+                        try await CosyVoiceTTS.synthesizeStream(
+                            text: cleaned, serverURL: serverURL, voice: cosyVoice,
+                            onChunk: chunkHandler)
+                    }
                     guard let self, self.playbackGeneration == generation else { return }
                     self.streamActive = false
                     self.playbackIdleIfDone()

@@ -32,6 +32,7 @@ enum CosyVoiceTTS {
     /// - Parameter onTask: 回调底层 URLSessionTask，供调用方取消（取消后服务端
     ///   会在句子边界提前停止，释放合成队列）
     static func synthesize(text: String, serverURL: String, voice: String,
+                           model: String = "cosyvoice2",
                            onTask: ((URLSessionTask) -> Void)? = nil) async throws -> Data {
         let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
@@ -43,7 +44,7 @@ enum CosyVoiceTTS {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 120
         let payload: [String: Any] = [
-            "model": "cosyvoice2",
+            "model": model,
             "input": text,
             "voice": voice,
             "response_format": "wav"
@@ -80,6 +81,7 @@ enum CosyVoiceTTS {
     /// 每收到一句就回调 onChunk（首句通常几秒内到达，可边收边播）。
     /// 取消：外层 Task 取消即断开连接，服务端在句子边界停止。
     static func synthesizeStream(text: String, serverURL: String, voice: String,
+                                 model: String = "cosyvoice2",
                                  onChunk: @escaping (Data) -> Void) async throws {
         let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
@@ -91,7 +93,7 @@ enum CosyVoiceTTS {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 300
         let payload: [String: Any] = [
-            "model": "cosyvoice2",
+            "model": model,
             "input": text,
             "voice": voice,
             "response_format": "wav"

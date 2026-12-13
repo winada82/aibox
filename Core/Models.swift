@@ -125,9 +125,11 @@ struct AppSettings: Codable {
     var ttsVoice: String = "zh-CN-XiaoxiaoNeural"
     /// 自部署 CosyVoice2 服务地址（OpenAI 兼容 /v1/audio/speech）
     var ttsServerURL: String = ""
+    /// 自部署 Qwen3-TTS 服务地址（OpenAI 兼容 /v1/audio/speech）
+    var ttsServerURLQwen: String = ""
 
     private enum CodingKeys: String, CodingKey {
-        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL, ttsServerURLQwen
     }
 
     init(providers: [ProviderProfile],
