@@ -13,6 +13,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
     private var playbackGeneration = 0
+    private var ttsTask: Task<Void, Never>?
 
     private override init() {
         super.init()
@@ -54,7 +55,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
             let cosyVoice = SettingsStore.shared.settings.ttsVoice
             let generation = playbackGeneration
             speakingMessageID = messageID
-            Task { [weak self] in
+            ttsTask = Task { [weak self] in
                 do {
                     let data = try await CosyVoiceTTS.synthesize(
                         text: cleaned, serverURL: serverURL, voice: cosyVoice)
@@ -62,6 +63,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
                 } catch {
                     guard let self, self.playbackGeneration == generation else { return }
+                    if Task.isCancelled { return }
                     self.speakWithSystem(cleaned, messageID: messageID)
                 }
             }
@@ -72,6 +74,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
 
     func stop() {
         playbackGeneration += 1
+        ttsTask?.cancel()
+        ttsTask = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }

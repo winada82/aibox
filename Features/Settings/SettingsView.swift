@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @ObservedObject private var speech = SpeechPlayer.shared
     @State private var showingAdd = false
     @State private var editingProvider: ProviderProfile?
     @State private var editingTemplate: PromptTemplate?
@@ -163,10 +164,23 @@ struct SettingsView: View {
                     settings.persist()
                 }
                 Button {
-                    SpeechPlayer.shared.toggleSpeak("你好，这是自部署 CosyVoice2 音色的试听。", messageID: "tts-preview")
+                    if speech.speakingMessageID == "tts-preview" {
+                        speech.stop()
+                    } else {
+                        speech.toggleSpeak("你好，这是试听。", messageID: "tts-preview")
+                    }
                 } label: {
-                    Label("试听", systemImage: "speaker.wave.2.fill")
-                        .font(.footnote)
+                    if speech.speakingMessageID == "tts-preview" {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                            Text("合成中，点按停止")
+                                .font(.footnote)
+                        }
+                    } else {
+                        Label("试听", systemImage: "speaker.wave.2.fill")
+                            .font(.footnote)
+                    }
                 }
                 Text("默认连接 https://fuxina.com:9102 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
                     .font(.caption)

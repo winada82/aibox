@@ -29,7 +29,10 @@ enum CosyVoiceTTS {
     }
 
     /// 合成语音，返回 WAV 数据
-    static func synthesize(text: String, serverURL: String, voice: String) async throws -> Data {
+    /// - Parameter onTask: 回调底层 URLSessionTask，供调用方取消（取消后服务端
+    ///   会在句子边界提前停止，释放合成队列）
+    static func synthesize(text: String, serverURL: String, voice: String,
+                           onTask: ((URLSessionTask) -> Void)? = nil) async throws -> Data {
         let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
         guard !base.isEmpty, let url = URL(string: base + "/v1/audio/speech") else {
@@ -47,12 +50,29 @@ enum CosyVoiceTTS {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw CosyVoiceError.noAudio }
-        guard (200..<300).contains(http.statusCode) else {
-            throw CosyVoiceError.badResponse(http.statusCode)
+        final class TaskBox: @unchecked Sendable { var task: URLSessionTask? }
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+                let task = URLSession.shared.dataTask(with: request) { data, response, error in
+                    if let error { cont.resume(throwing: error); return }
+                    guard let http = response as? HTTPURLResponse else {
+                        cont.resume(throwing: CosyVoiceError.noAudio); return
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        cont.resume(throwing: CosyVoiceError.badResponse(http.statusCode)); return
+                    }
+                    guard let data, data.count > 1000 else {
+                        cont.resume(throwing: CosyVoiceError.noAudio); return
+                    }
+                    cont.resume(returning: data)
+                }
+                box.task = task
+                onTask?(task)
+                task.resume()
+            }
+        } onCancel: {
+            box.task?.cancel()
         }
-        guard data.count > 1000 else { throw CosyVoiceError.noAudio }
-        return data
     }
 }
