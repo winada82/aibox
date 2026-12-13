@@ -3,6 +3,9 @@ import Foundation
 /// 自部署 CosyVoice2 语音合成服务（OpenAI 兼容 /v1/audio/speech 接口）。
 /// 服务端把文本合成为 WAV 返回，音质接近豆包，支持内置中英文音色。
 enum CosyVoiceTTS {
+    /// 默认服务地址：自建服务器上的 CosyVoice2（nginx 反代 8097 → 9002）
+    static let defaultServerURL = "https://fuxina.com:8097"
+
     struct VoiceOption: Identifiable, Hashable {
         let id: String
         let name: String

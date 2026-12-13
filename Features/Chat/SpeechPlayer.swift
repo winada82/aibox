@@ -48,12 +48,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
                 }
             }
         } else if engine == "cosyvoice" {
-            let serverURL = SettingsStore.shared.settings.ttsServerURL
+            let saved = SettingsStore.shared.settings.ttsServerURL
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let serverURL = saved.isEmpty ? CosyVoiceTTS.defaultServerURL : saved
             let cosyVoice = SettingsStore.shared.settings.ttsVoice
-            guard !serverURL.isEmpty else {
-                speakWithSystem(cleaned, messageID: messageID)
-                return
-            }
             let generation = playbackGeneration
             speakingMessageID = messageID
             Task { [weak self] in
