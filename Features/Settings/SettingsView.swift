@@ -118,10 +118,19 @@ struct SettingsView: View {
     private var voiceSection: some View {
         Section("朗读音色") {
             Picker("引擎", selection: $settings.settings.ttsEngine) {
+                Text("豆包级·自部署").tag("cosyvoice")
                 Text("神经网络·自然（需网络）").tag("edge")
                 Text("系统语音·离线").tag("system")
             }
-            .onChange(of: settings.settings.ttsEngine) { _, _ in
+            .onChange(of: settings.settings.ttsEngine) { _, newValue in
+                // 切换引擎时，若当前音色不属于该引擎则自动换成默认音色
+                if newValue == "cosyvoice",
+                   !CosyVoiceTTS.voiceOptions.contains(where: { $0.id == settings.settings.ttsVoice }) {
+                    settings.settings.ttsVoice = "zh_playful"
+                } else if newValue == "edge",
+                          !EdgeTTS.voiceOptions.contains(where: { $0.id == settings.settings.ttsVoice }) {
+                    settings.settings.ttsVoice = "zh-CN-XiaoxiaoNeural"
+                }
                 settings.persist()
             }
             if settings.settings.ttsEngine == "edge" {
@@ -134,6 +143,32 @@ struct SettingsView: View {
                     settings.persist()
                 }
                 Text("微软 Edge 神经网络音色，接近真人；网络异常时自动回退系统语音。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if settings.settings.ttsEngine == "cosyvoice" {
+                TextField("服务地址，如 http://43.108.111.204:9002", text: $settings.settings.ttsServerURL)
+                    .keyboardType(.URL)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .onChange(of: settings.settings.ttsServerURL) { _, _ in
+                        settings.persist()
+                    }
+                Picker("音色", selection: $settings.settings.ttsVoice) {
+                    ForEach(CosyVoiceTTS.voiceOptions) { option in
+                        Text(option.name).tag(option.id)
+                    }
+                }
+                .onChange(of: settings.settings.ttsVoice) { _, _ in
+                    settings.persist()
+                }
+                Button {
+                    SpeechPlayer.shared.toggleSpeak("你好，这是自部署 CosyVoice2 音色的试听。", messageID: "tts-preview")
+                } label: {
+                    Label("试听", systemImage: "speaker.wave.2.fill")
+                        .font(.footnote)
+                }
+                Text("自部署 CosyVoice2 服务（OpenAI 兼容接口），音质接近豆包；服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -1,8 +1,9 @@
 import Foundation
 import AVFoundation
 
-/// 回复朗读：默认使用微软 Edge 神经网络音色（自然接近真人），
-/// 可在设置中切换为系统语音；音频统一走外放（扬声器）。
+/// 回复朗读：支持三种引擎——微软 Edge 神经网络音色（免费）、
+/// 自部署 CosyVoice2 服务（音质接近豆包）、系统语音（离线）；
+/// 音频统一走外放（扬声器）。
 @MainActor
 final class SpeechPlayer: NSObject, ObservableObject {
     static let shared = SpeechPlayer()
@@ -39,6 +40,26 @@ final class SpeechPlayer: NSObject, ObservableObject {
             Task { [weak self] in
                 do {
                     let data = try await EdgeTTS.synthesize(text: cleaned, voice: voice)
+                    guard let self, self.playbackGeneration == generation else { return }
+                    self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
+                } catch {
+                    guard let self, self.playbackGeneration == generation else { return }
+                    self.speakWithSystem(cleaned, messageID: messageID)
+                }
+            }
+        } else if engine == "cosyvoice" {
+            let serverURL = SettingsStore.shared.settings.ttsServerURL
+            let cosyVoice = SettingsStore.shared.settings.ttsVoice
+            guard !serverURL.isEmpty else {
+                speakWithSystem(cleaned, messageID: messageID)
+                return
+            }
+            let generation = playbackGeneration
+            speakingMessageID = messageID
+            Task { [weak self] in
+                do {
+                    let data = try await CosyVoiceTTS.synthesize(
+                        text: cleaned, serverURL: serverURL, voice: cosyVoice)
                     guard let self, self.playbackGeneration == generation else { return }
                     self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
                 } catch {
