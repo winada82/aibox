@@ -308,11 +308,11 @@ struct ConversationView: View {
                     Button {
                         speechPlayer.stop()
                     } label: {
-                        Text("跳过朗读")
+                        Label("跳过朗读", systemImage: "forward.fill")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
                     holdToTalkButton
                 }
