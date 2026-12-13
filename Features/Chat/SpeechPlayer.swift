@@ -15,6 +15,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var playbackGeneration = 0
     private var ttsTask: Task<Void, Never>?
 
+    // 流式播放状态：句块入队、串行播放
+    private var streamActive = false
+    private var streamGotAudio = false
+    private var pendingChunks: [Data] = []
+
     private override init() {
         super.init()
         synthesizer.delegate = self
@@ -55,16 +60,30 @@ final class SpeechPlayer: NSObject, ObservableObject {
             let cosyVoice = SettingsStore.shared.settings.ttsVoice
             let generation = playbackGeneration
             speakingMessageID = messageID
+            streamActive = true
+            streamGotAudio = false
+            pendingChunks.removeAll()
             ttsTask = Task { [weak self] in
                 do {
-                    let data = try await CosyVoiceTTS.synthesize(
-                        text: cleaned, serverURL: serverURL, voice: cosyVoice)
+                    try await CosyVoiceTTS.synthesizeStream(
+                        text: cleaned, serverURL: serverURL, voice: cosyVoice,
+                        onChunk: { [weak self] data in
+                            Task { @MainActor in
+                                self?.enqueueChunk(data, generation: generation)
+                            }
+                        })
                     guard let self, self.playbackGeneration == generation else { return }
-                    self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
+                    self.streamActive = false
+                    self.playbackIdleIfDone()
                 } catch {
                     guard let self, self.playbackGeneration == generation else { return }
+                    self.streamActive = false
                     if Task.isCancelled { return }
-                    self.speakWithSystem(cleaned, messageID: messageID)
+                    if self.streamGotAudio {
+                        self.playbackIdleIfDone()  // 已播出一部分后中断：就此停止
+                    } else {
+                        self.speakWithSystem(cleaned, messageID: messageID)
+                    }
                 }
             }
         } else {
@@ -76,11 +95,42 @@ final class SpeechPlayer: NSObject, ObservableObject {
         playbackGeneration += 1
         ttsTask?.cancel()
         ttsTask = nil
+        streamActive = false
+        streamGotAudio = false
+        pendingChunks.removeAll()
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         audioPlayer?.stop()
         audioPlayer = nil
+        speakingMessageID = nil
+    }
+
+    /// 流式：收到一句音频入队，空闲时立即播放
+    private func enqueueChunk(_ data: Data, generation: Int) {
+        guard playbackGeneration == generation else { return }
+        streamGotAudio = true
+        pendingChunks.append(data)
+        playNextChunk()
+    }
+
+    private func playNextChunk() {
+        guard audioPlayer == nil, !pendingChunks.isEmpty else { return }
+        let data = pendingChunks.removeFirst()
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.prepareToPlay()
+            audioPlayer = player
+            player.play()
+        } catch {
+            playbackIdleIfDone()
+        }
+    }
+
+    /// 流已结束且全部播完 → 清除朗读状态
+    private func playbackIdleIfDone() {
+        guard !streamActive, pendingChunks.isEmpty, audioPlayer == nil else { return }
         speakingMessageID = nil
     }
 
@@ -149,7 +199,11 @@ extension SpeechPlayer: AVAudioPlayerDelegate {
         Task { @MainActor in
             guard self.audioPlayer === player else { return }
             self.audioPlayer = nil
-            self.speakingMessageID = nil
+            if self.pendingChunks.isEmpty {
+                self.playbackIdleIfDone()
+            } else {
+                self.playNextChunk()
+            }
         }
     }
 }
