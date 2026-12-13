@@ -255,8 +255,10 @@ struct CodeBlockView: View {
 
 struct MessageBubble: View {
     let message: ChatMessage
+    let conversationID: String
 
     @ObservedObject private var speechPlayer = SpeechPlayer.shared
+    @EnvironmentObject private var chat: ChatStore
 
     private var isUser: Bool { message.role == .user }
 
@@ -273,9 +275,6 @@ struct MessageBubble: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    .padding(12)
-                    .background(Color.primary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 } else {
                     VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
                         if !message.attachments.isEmpty {
@@ -290,10 +289,14 @@ struct MessageBubble: View {
                             }
                         }
                     }
-                    .padding(12)
-                    .background(isUser ? Color.accentColor : Color.primary.opacity(0.06))
-                    .foregroundStyle(isUser ? Color.white : Color.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background {
+                        if isUser {
+                            RoundedRectangle(cornerRadius: 18)
+                                .fill(Color.accentColor.opacity(0.14))
+                        }
+                    }
                 }
 
                 if message.isError {
@@ -302,22 +305,32 @@ struct MessageBubble: View {
                         .foregroundStyle(.red)
                 }
 
-                if message.role == .assistant && !message.content.isEmpty && !message.isError {
-                    Button {
-                        speechPlayer.toggleSpeak(message.content, messageID: message.id)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
-                            Text(speechPlayer.speakingMessageID == message.id ? "停止朗读" : "朗读")
+                if message.role == .assistant && !message.content.isEmpty && !message.isError
+                    && chat.streamingConversationID != conversationID {
+                    HStack(spacing: 20) {
+                        Button {
+                            UIPasteboard.general.string = message.content
+                        } label: {
+                            Image(systemName: "doc.on.doc")
                         }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Button {
+                            speechPlayer.toggleSpeak(message.content, messageID: message.id)
+                        } label: {
+                            Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
+                        }
+                        Button {
+                            chat.regenerate(conversationID: conversationID)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .buttonStyle(.plain)
                 }
             }
 
-            if !isUser { Spacer(minLength: 48) }
+            if !isUser { Spacer(minLength: 16) }
         }
         .contextMenu {
             Button {

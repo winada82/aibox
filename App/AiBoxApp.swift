@@ -8,6 +8,7 @@ struct AiBoxApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .tint(Color(red: 0.302, green: 0.420, blue: 0.996)) // DeepSeek 蓝 #4D6BFE
                 .environmentObject(chat)
                 .environmentObject(SettingsStore.shared)
         }

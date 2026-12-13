@@ -19,6 +19,7 @@ struct ConversationView: View {
     @State private var showTemplates = false
     @State private var showPersona = false
     @State private var showFileImporter = false
+    @State private var showPhotoPicker = false
     @StateObject private var voice = VoiceInputManager()
     @ObservedObject private var speechPlayer = SpeechPlayer.shared
     @FocusState private var inputFocused: Bool
@@ -132,6 +133,7 @@ struct ConversationView: View {
                       allowsMultipleSelection: false) { result in
             handleFileImport(result)
         }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $pickerItems, matching: .images)
         .onDisappear {
             speechPlayer.stop()
             if voice.isRecording { voice.stop() }
@@ -193,7 +195,7 @@ struct ConversationView: View {
                     ScrollView {
                         LazyVStack(spacing: 14) {
                             ForEach(conversation.messages) { message in
-                                MessageBubble(message: message)
+                                MessageBubble(message: message, conversationID: conversationID)
                                     .id(message.id)
                             }
                             Color.clear
@@ -387,67 +389,76 @@ struct ConversationView: View {
     }
 
     private var inputBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 26))
-            }
-            .disabled(chat.isStreaming || pendingAttachments.count >= 6 || isLoadingImages)
+        HStack(alignment: .bottom, spacing: 10) {
+            Menu {
+                Button {
+                    showPhotoPicker = true
+                } label: {
+                    Label("照片", systemImage: "photo.on.rectangle")
+                }
+                .disabled(pendingAttachments.count >= 6 || isLoadingImages)
 
-            Button {
-                showCamera = true
-            } label: {
-                Image(systemName: "camera.fill")
-                    .font(.system(size: 24))
-            }
-            .disabled(chat.isStreaming || pendingAttachments.count >= 6)
+                Button {
+                    showCamera = true
+                } label: {
+                    Label("拍照", systemImage: "camera")
+                }
+                .disabled(pendingAttachments.count >= 6)
 
-            Button {
-                showFileImporter = true
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("文件", systemImage: "doc.text")
+                }
             } label: {
-                Image(systemName: "doc.text")
-                    .font(.system(size: 23))
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.secondary)
             }
             .disabled(chat.isStreaming)
 
-            Image(systemName: isHolding ? "waveform" : "mic.fill")
-                .font(.system(size: 24))
-                .foregroundStyle(isHolding ? Color.accentColor : Color.primary)
-                .frame(width: 40, height: 40)
-                .contentShape(Rectangle())
-                .gesture(holdToTalkGesture)
-
-            TextField("输入消息…", text: $draft, axis: .vertical)
+            TextField("发消息…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
                 .focused($inputFocused)
-                .padding(8)
-                .background(Color.primary.opacity(0.06))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 20))
 
             if chat.streamingConversationID == conversationID {
                 Button {
                     chat.stopStreaming()
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.red)
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color(.systemBackground))
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.primary))
                 }
                 .buttonStyle(.plain)
-            } else {
+            } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
                 Button {
                     send()
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 34))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(.systemBackground))
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.primary))
                 }
                 .buttonStyle(.plain)
-                .disabled(
-                    (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty) ||
-                    chat.isStreaming
-                )
+            } else {
+                Image(systemName: isHolding ? "waveform" : "mic.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(.systemBackground))
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.primary))
+                    .contentShape(Circle())
+                    .gesture(holdToTalkGesture)
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(.thinMaterial)
     }
 
