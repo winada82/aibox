@@ -147,7 +147,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             if settings.settings.ttsEngine == "cosyvoice" {
-                TextField("留空则使用 https://fuxina.com:8097", text: $settings.settings.ttsServerURL)
+                TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
                     .keyboardType(.URL)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -168,7 +168,7 @@ struct SettingsView: View {
                     Label("试听", systemImage: "speaker.wave.2.fill")
                         .font(.footnote)
                 }
-                Text("默认连接 https://fuxina.com:8097 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
+                Text("默认连接 https://fuxina.com:9102 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
