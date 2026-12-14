@@ -33,6 +33,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private let startThresholdSeconds: Double = 0.5
     private var diagChunks = 0
     private var diagSeconds: Double = 0
+    private var diagAnyAudio = false
 
     // 看门狗：引擎启动后若迟迟无声（lastRenderTime 为 nil），退回逐块 AVAudioPlayer
     private var scheduledItems: [(data: Data, buf: AVAudioPCMBuffer)] = []
@@ -89,7 +90,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             pendingChunks.removeAll()
             diagChunks = 0
             diagSeconds = 0
+            diagAnyAudio = false
             lastDiag = "开始朗读：\(engine) 音色\(cosyVoice) 服务\(serverURL)"
+            DiagReport.send("tts-start engine=\(engine) voice=\(cosyVoice) chars=\(cleaned.count)")
             ttsTask = Task { [weak self] in
                 do {
                     let chunkHandler: (Data) -> Void = { [weak self] data in
@@ -108,7 +111,14 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     }
                     guard let self, self.playbackGeneration == generation else { return }
                     self.streamActive = false
-                    self.checkStreamFinish()
+                    if self.diagAnyAudio {
+                        DiagReport.send("tts-stream-done chunks=\(self.diagChunks)")
+                        self.checkStreamFinish()
+                    } else {
+                        // HTTP 成功但一块音频都没收到：回退系统语音并上报
+                        DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
+                        self.speakWithSystem(cleaned, messageID: messageID)
+                    }
                 } catch {
                     guard let self, self.playbackGeneration == generation else { return }
                     self.streamActive = false
@@ -116,6 +126,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     if self.streamGotAudio {
                         self.checkStreamFinish()  // 已播出一部分后中断：就此停止
                     } else {
+                        DiagReport.send("tts-error \(error.localizedDescription)")
                         self.lastDiag = "朗读失败：\(error.localizedDescription)"
                         self.speakWithSystem(cleaned, messageID: messageID)
                     }
@@ -159,6 +170,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func enqueueChunk(_ data: Data, generation: Int) {
         guard playbackGeneration == generation else { return }
         streamGotAudio = true
+        diagAnyAudio = true
+        DiagReport.send("tts-chunk n=\(diagChunks + 1) bytes=\(data.count)")
         if engineBroken {
             // 引擎已确认无声：继续逐块 AVAudioPlayer 播放
             pendingChunks.append(data)
@@ -179,10 +192,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     bufferedSeconds = 0
                     engineBroken = true
                     lastDiag += "｜引擎启动失败→逐块播放"
+                    DiagReport.send("tts-engine-fail")
                     playNextChunk()
                     return
                 }
                 lastDiag += "｜引擎已启动"
+                DiagReport.send("tts-engine-started")
             }
             drainPendingBuffers()
             startFallbackWatchdogIfNeeded()
@@ -248,6 +263,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
                self.scheduledUnplayed > 0 || !self.pendingBuffers.isEmpty {
                 self.fallbackToAVAudioPlayer()
                 self.lastDiag += "｜引擎无声→已转逐块播放"
+                DiagReport.send("tts-engine-silent-fallback")
             }
         }
     }
@@ -337,6 +353,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
             let playerOk = self.playPlayerBeep()
             self.lastDiag = "自检完成：引擎\(engineOk ? "✓" : "✗") 播放器\(playerOk ? "✓" : "✗")。听到几声？"
+            DiagReport.send("selftest engine=\(engineOk ? "ok" : "fail") player=\(playerOk ? "ok" : "fail")")
         }
     }
 
