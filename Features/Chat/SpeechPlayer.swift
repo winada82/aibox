@@ -4,6 +4,8 @@ import AVFoundation
 /// 回复朗读：支持四种引擎——微软 Edge 神经网络音色（免费）、
 /// 自部署 CosyVoice2 服务（音质接近豆包）、自部署 Qwen3-TTS 服务、系统语音（离线）；
 /// 音频统一走外放（扬声器）。
+/// 流式音频使用 AVAudioEngine + AVAudioPlayerNode 无缝衔接播放，
+/// 避免逐块 AVAudioPlayer 造成的块间停顿（“碟片卡顿”）。
 @MainActor
 final class SpeechPlayer: NSObject, ObservableObject {
     static let shared = SpeechPlayer()
@@ -19,6 +21,14 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var streamActive = false
     private var streamGotAudio = false
     private var pendingChunks: [Data] = []
+
+    // 无缝流式播放：缓冲攒够后启动引擎，逐块排期，块间零间隙
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var pendingBuffers: [(data: Data, buf: AVAudioPCMBuffer)] = []
+    private var scheduledUnplayed = 0
+    private var bufferedSeconds: Double = 0
+    private let startThresholdSeconds: Double = 0.5
 
     private override init() {
         super.init()
@@ -86,13 +96,13 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     }
                     guard let self, self.playbackGeneration == generation else { return }
                     self.streamActive = false
-                    self.playbackIdleIfDone()
+                    self.checkStreamFinish()
                 } catch {
                     guard let self, self.playbackGeneration == generation else { return }
                     self.streamActive = false
                     if Task.isCancelled { return }
                     if self.streamGotAudio {
-                        self.playbackIdleIfDone()  // 已播出一部分后中断：就此停止
+                        self.checkStreamFinish()  // 已播出一部分后中断：就此停止
                     } else {
                         self.speakWithSystem(cleaned, messageID: messageID)
                     }
@@ -110,6 +120,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
         streamActive = false
         streamGotAudio = false
         pendingChunks.removeAll()
+        pendingBuffers.removeAll()
+        scheduledUnplayed = 0
+        bufferedSeconds = 0
+        if let node = playerNode { node.stop() }
+        if let engine = audioEngine {
+            engine.stop()
+            if let node = playerNode { engine.detach(node) }
+        }
+        playerNode = nil
+        audioEngine = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -118,14 +138,64 @@ final class SpeechPlayer: NSObject, ObservableObject {
         speakingMessageID = nil
     }
 
-    /// 流式：收到一句音频入队，空闲时立即播放
+    /// 流式：收到一块音频入队；攒够阈值后启动无缝播放
     private func enqueueChunk(_ data: Data, generation: Int) {
         guard playbackGeneration == generation else { return }
         streamGotAudio = true
-        pendingChunks.append(data)
-        playNextChunk()
+        if let buf = Self.pcmBuffer(fromWav: data) {
+            pendingBuffers.append((data, buf))
+            bufferedSeconds += Double(buf.frameLength) / buf.format.sampleRate
+            if audioEngine == nil && bufferedSeconds >= startThresholdSeconds {
+                if !startStreamEngine() {
+                    // 引擎启动失败：全部退回逐块 AVAudioPlayer 播放
+                    for item in pendingBuffers { pendingChunks.append(item.data) }
+                    pendingBuffers.removeAll()
+                    bufferedSeconds = 0
+                    playNextChunk()
+                    return
+                }
+            }
+            drainPendingBuffers()
+        } else {
+            // 解析失败：退回逐块 AVAudioPlayer 播放
+            pendingChunks.append(data)
+            playNextChunk()
+        }
     }
 
+    private func startStreamEngine() -> Bool {
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        guard let fmt = pendingBuffers.first?.buf.format else { return false }
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        do {
+            try engine.start()
+            audioEngine = engine
+            playerNode = node
+            return true
+        } catch {
+            engine.detach(node)
+            return false
+        }
+    }
+
+    private func drainPendingBuffers() {
+        guard let node = playerNode, let engine = audioEngine, engine.isRunning else { return }
+        while !pendingBuffers.isEmpty {
+            let buf = pendingBuffers.removeFirst().buf
+            scheduledUnplayed += 1
+            node.scheduleBuffer(buf, at: nil, options: [], completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.audioEngine === engine else { return }
+                    self.scheduledUnplayed = max(0, self.scheduledUnplayed - 1)
+                    self.checkStreamFinish()
+                }
+            })
+        }
+    }
+
+    /// 旧路径（解析失败的块 / 兜底）：逐块 AVAudioPlayer
     private func playNextChunk() {
         guard audioPlayer == nil, !pendingChunks.isEmpty else { return }
         let data = pendingChunks.removeFirst()
@@ -136,13 +206,32 @@ final class SpeechPlayer: NSObject, ObservableObject {
             audioPlayer = player
             player.play()
         } catch {
-            playbackIdleIfDone()
+            checkStreamFinish()
         }
     }
 
-    /// 流已结束且全部播完 → 清除朗读状态
+    /// 流已结束且全部播完 → 拆除引擎、清除朗读状态
+    private func checkStreamFinish() {
+        guard !streamActive,
+              pendingBuffers.isEmpty, pendingChunks.isEmpty,
+              scheduledUnplayed <= 0, audioPlayer == nil else { return }
+        finishStreamPlayback()
+    }
+
     private func playbackIdleIfDone() {
-        guard !streamActive, pendingChunks.isEmpty, audioPlayer == nil else { return }
+        checkStreamFinish()
+    }
+
+    private func finishStreamPlayback() {
+        if let node = playerNode, let engine = audioEngine {
+            node.stop()
+            engine.stop()
+            engine.detach(node)
+        }
+        playerNode = nil
+        audioEngine = nil
+        scheduledUnplayed = 0
+        bufferedSeconds = 0
         speakingMessageID = nil
     }
 
@@ -174,6 +263,54 @@ final class SpeechPlayer: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
         try? session.setActive(true)
+    }
+
+    /// 从 WAV 字节流解析出 PCMBuffer（16-bit PCM，任意采样率/声道数）
+    static func pcmBuffer(fromWav data: Data) -> AVAudioPCMBuffer? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 44,
+              bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46  // "RIFF"
+        else { return nil }
+        var i = 12
+        var sampleRate = 0
+        var channels = 0
+        var bitsPerSample = 0
+        var dataBytes: [UInt8] = []
+        while i + 8 <= bytes.count {
+            let id = String(bytes: bytes[i..<i + 4], encoding: .ascii) ?? ""
+            let size = Int(bytes[i + 4]) | (Int(bytes[i + 5]) << 8)
+                | (Int(bytes[i + 6]) << 16) | (Int(bytes[i + 7]) << 24)
+            if id == "fmt " && i + 24 <= bytes.count {
+                channels = Int(bytes[i + 10]) | (Int(bytes[i + 11]) << 8)
+                sampleRate = Int(bytes[i + 12]) | (Int(bytes[i + 13]) << 8)
+                    | (Int(bytes[i + 14]) << 16) | (Int(bytes[i + 15]) << 24)
+                bitsPerSample = Int(bytes[i + 22]) | (Int(bytes[i + 23]) << 8)
+            } else if id == "data" {
+                let end = min(i + 8 + size, bytes.count)
+                guard end > i + 8 else { return nil }
+                dataBytes = Array(bytes[(i + 8)..<end])
+                break
+            }
+            i += 8 + size + (size % 2)
+        }
+        guard sampleRate > 0, channels > 0, bitsPerSample == 16,
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                         sampleRate: Double(sampleRate),
+                                         channels: AVAudioChannelCount(channels),
+                                         interleaved: true)
+        else { return nil }
+        let frameCount = dataBytes.count / (2 * channels)
+        guard frameCount > 0,
+              let buf = AVAudioPCMBuffer(pcmFormat: format,
+                                         frameCapacity: AVAudioFrameCount(frameCount))
+        else { return nil }
+        buf.frameLength = AVAudioFrameCount(frameCount)
+        if let dst = buf.int16ChannelData?.first {
+            dataBytes.withUnsafeBufferPointer { src in
+                memcpy(dst, src.baseAddress, dataBytes.count)
+            }
+        }
+        return buf
     }
 
     /// 去掉 Markdown 标记，让朗读更自然
@@ -212,7 +349,7 @@ extension SpeechPlayer: AVAudioPlayerDelegate {
             guard self.audioPlayer === player else { return }
             self.audioPlayer = nil
             if self.pendingChunks.isEmpty {
-                self.playbackIdleIfDone()
+                self.checkStreamFinish()
             } else {
                 self.playNextChunk()
             }
