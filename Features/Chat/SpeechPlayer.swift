@@ -30,6 +30,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var bufferedSeconds: Double = 0
     private let startThresholdSeconds: Double = 0.5
 
+    // 看门狗：引擎启动后若迟迟无声（lastRenderTime 为 nil），退回逐块 AVAudioPlayer
+    private var scheduledItems: [(data: Data, buf: AVAudioPCMBuffer)] = []
+    private var engineBroken = false
+    private var fallbackCheckTask: Task<Void, Never>?
+
     private override init() {
         super.init()
         synthesizer.delegate = self
@@ -121,8 +126,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
         streamGotAudio = false
         pendingChunks.removeAll()
         pendingBuffers.removeAll()
+        scheduledItems.removeAll()
         scheduledUnplayed = 0
         bufferedSeconds = 0
+        engineBroken = false
+        fallbackCheckTask?.cancel()
+        fallbackCheckTask = nil
         if let node = playerNode { node.stop() }
         if let engine = audioEngine {
             engine.stop()
@@ -142,6 +151,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func enqueueChunk(_ data: Data, generation: Int) {
         guard playbackGeneration == generation else { return }
         streamGotAudio = true
+        if engineBroken {
+            // 引擎已确认无声：继续逐块 AVAudioPlayer 播放
+            pendingChunks.append(data)
+            playNextChunk()
+            return
+        }
         if let buf = Self.pcmBuffer(fromWav: data) {
             pendingBuffers.append((data, buf))
             bufferedSeconds += Double(buf.frameLength) / buf.format.sampleRate
@@ -151,13 +166,22 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     for item in pendingBuffers { pendingChunks.append(item.data) }
                     pendingBuffers.removeAll()
                     bufferedSeconds = 0
+                    engineBroken = true
                     playNextChunk()
                     return
                 }
             }
             drainPendingBuffers()
+            startFallbackWatchdogIfNeeded()
         } else {
-            // 解析失败：退回逐块 AVAudioPlayer 播放
+            // 解析失败：已缓冲的音频全部转入逐块路径，拆掉引擎（若有）
+            for item in pendingBuffers { pendingChunks.append(item.data) }
+            pendingBuffers.removeAll()
+            bufferedSeconds = 0
+            if audioEngine != nil || playerNode != nil {
+                fallbackToAVAudioPlayer()
+            }
+            engineBroken = true
             pendingChunks.append(data)
             playNextChunk()
         }
@@ -183,16 +207,54 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func drainPendingBuffers() {
         guard let node = playerNode, let engine = audioEngine, engine.isRunning else { return }
         while !pendingBuffers.isEmpty {
-            let buf = pendingBuffers.removeFirst().buf
+            let item = pendingBuffers.removeFirst()
+            scheduledItems.append(item)
             scheduledUnplayed += 1
-            node.scheduleBuffer(buf, at: nil, options: [], completionHandler: { [weak self] in
+            node.scheduleBuffer(item.buf, at: nil, options: [], completionHandler: { [weak self] in
                 Task { @MainActor in
                     guard let self, self.audioEngine === engine else { return }
                     self.scheduledUnplayed = max(0, self.scheduledUnplayed - 1)
+                    if let idx = self.scheduledItems.firstIndex(where: { $0.buf === item.buf }) {
+                        self.scheduledItems.remove(at: idx)
+                    }
                     self.checkStreamFinish()
                 }
             })
         }
+    }
+
+    /// 引擎启动 2 秒后检查：节点从未渲染（lastRenderTime 为 nil）且仍有待播音频
+    /// → 判定引擎无声，把已排期/待播的块退回逐块 AVAudioPlayer 播放
+    private func startFallbackWatchdogIfNeeded() {
+        guard fallbackCheckTask == nil else { return }
+        fallbackCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard let node = self.playerNode else { return }
+            if node.lastRenderTime == nil,
+               self.scheduledUnplayed > 0 || !self.pendingBuffers.isEmpty {
+                self.fallbackToAVAudioPlayer()
+            }
+        }
+    }
+
+    /// 拆除引擎，把未播完的音频全部转交旧的逐块 AVAudioPlayer 路径
+    private func fallbackToAVAudioPlayer() {
+        if let engine = audioEngine, let node = playerNode {
+            node.stop()
+            engine.stop()
+            engine.detach(node)
+        }
+        playerNode = nil
+        audioEngine = nil
+        engineBroken = true
+        for item in scheduledItems { pendingChunks.append(item.data) }
+        scheduledItems.removeAll()
+        for item in pendingBuffers { pendingChunks.append(item.data) }
+        pendingBuffers.removeAll()
+        scheduledUnplayed = 0
+        bufferedSeconds = 0
+        playNextChunk()
     }
 
     /// 旧路径（解析失败的块 / 兜底）：逐块 AVAudioPlayer
@@ -212,8 +274,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
 
     /// 流已结束且全部播完 → 拆除引擎、清除朗读状态
     private func checkStreamFinish() {
-        guard !streamActive,
-              pendingBuffers.isEmpty, pendingChunks.isEmpty,
+        guard !streamActive else { return }
+        // 流已结束但引擎从未启动（音频太短未达阈值）：冲刷为逐块播放
+        if audioEngine == nil && playerNode == nil && !pendingBuffers.isEmpty {
+            for item in pendingBuffers { pendingChunks.append(item.data) }
+            pendingBuffers.removeAll()
+            bufferedSeconds = 0
+            playNextChunk()
+            return
+        }
+        guard pendingBuffers.isEmpty, pendingChunks.isEmpty,
               scheduledUnplayed <= 0, audioPlayer == nil else { return }
         finishStreamPlayback()
     }
@@ -230,8 +300,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
         }
         playerNode = nil
         audioEngine = nil
+        scheduledItems.removeAll()
         scheduledUnplayed = 0
         bufferedSeconds = 0
+        engineBroken = false
+        fallbackCheckTask?.cancel()
+        fallbackCheckTask = nil
         speakingMessageID = nil
     }
 
