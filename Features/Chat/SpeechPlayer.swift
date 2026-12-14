@@ -350,7 +350,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
             else { return false }
             engine.connect(node, to: engine.mainMixerNode, format: fmt)
             try engine.start()
-            node.scheduleBuffer(Self.toneBuffer(freq: 440, rate: 24000, seconds: 0.6), at: nil)
+            node.scheduleBuffer(Self.toneBuffer(freq: 440, rate: 24000, seconds: 0.6),
+                                at: nil, options: [], completionHandler: nil)
             node.play()
             try? await Task.sleep(nanoseconds: 800_000_000)
             let rendered = node.lastRenderTime != nil
