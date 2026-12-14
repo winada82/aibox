@@ -305,7 +305,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
                                          frameCapacity: AVAudioFrameCount(frameCount))
         else { return nil }
         buf.frameLength = AVAudioFrameCount(frameCount)
-        if let dst = buf.int16ChannelData?.first {
+        if let channelPtr = buf.int16ChannelData {
+            let dst = channelPtr.pointee  // 单声道：通道 0 即整段数据
             dataBytes.withUnsafeBufferPointer { src in
                 memcpy(dst, src.baseAddress, dataBytes.count)
             }
