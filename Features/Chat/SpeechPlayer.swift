@@ -39,6 +39,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var scheduledItems: [(data: Data, buf: AVAudioPCMBuffer)] = []
     private var engineBroken = false
     private var fallbackCheckTask: Task<Void, Never>?
+    /// 混音器输出振幅探针：判定引擎是否真正出声（渲染≠有声）
+    private var signalProbe: SignalProbe?
 
     private override init() {
         super.init()
@@ -155,9 +157,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
         if let engine = audioEngine {
             engine.stop()
             if let node = playerNode { engine.detach(node) }
+            if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
+        signalProbe = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -221,12 +225,18 @@ final class SpeechPlayer: NSObject, ObservableObject {
         engine.attach(node)
         guard let fmt = pendingBuffers.first?.buf.format else { return false }
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        let probe = SignalProbe()
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+            probe.feed(buffer)
+        }
         do {
             try engine.start()
             audioEngine = engine
             playerNode = node
+            signalProbe = probe
             return true
         } catch {
+            engine.mainMixerNode.removeTap(onBus: 0)
             engine.detach(node)
             return false
         }
@@ -259,7 +269,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled else { return }
             guard let node = self.playerNode else { return }
-            if node.lastRenderTime == nil,
+            // 探针没测到任何信号 = 引擎没出声（无论渲染与否）→ 转兜底
+            if self.signalProbe?.hadSignal != true,
                self.scheduledUnplayed > 0 || !self.pendingBuffers.isEmpty {
                 self.fallbackToAVAudioPlayer()
                 self.lastDiag += "｜引擎无声→已转逐块播放"
@@ -274,9 +285,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
             node.stop()
             engine.stop()
             engine.detach(node)
+            if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
+        signalProbe = nil
         engineBroken = true
         for item in scheduledItems { pendingChunks.append(item.data) }
         scheduledItems.removeAll()
@@ -327,9 +340,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
             node.stop()
             engine.stop()
             engine.detach(node)
+            if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
+        signalProbe = nil
         scheduledItems.removeAll()
         scheduledUnplayed = 0
         bufferedSeconds = 0
@@ -348,35 +363,47 @@ final class SpeechPlayer: NSObject, ObservableObject {
         configureAudioSessionForPlayback()
         lastDiag = "自检：播放引擎提示音（第一声）…"
         Task { @MainActor in
-            let engineOk = await self.playEngineBeep()
-            self.lastDiag = "自检：引擎提示音\(engineOk ? "已正常渲染" : "未渲染")；播放播放器提示音（第二声）…"
+            let engineStatus = await self.playEngineBeep()
+            self.lastDiag = "自检：引擎提示音[\(engineStatus)]；播放播放器提示音（第二声）…"
             try? await Task.sleep(nanoseconds: 500_000_000)
             let playerOk = self.playPlayerBeep()
-            self.lastDiag = "自检完成：引擎\(engineOk ? "✓" : "✗") 播放器\(playerOk ? "✓" : "✗")。听到几声？"
-            DiagReport.send("selftest engine=\(engineOk ? "ok" : "fail") player=\(playerOk ? "ok" : "fail")")
+            self.lastDiag = "自检完成：引擎[\(engineStatus)] 播放器\(playerOk ? "✓" : "✗")。听到几声？"
+            DiagReport.send("selftest engine=\(engineStatus) player=\(playerOk ? "ok" : "fail")")
         }
     }
 
-    private func playEngineBeep() async -> Bool {
+    /// 返回状态字符串：ok（有信号）/ silent（渲染了但探针无信号）/ norender（未渲染）/ fail（异常）
+    private func playEngineBeep() async -> String {
         do {
             let engine = AVAudioEngine()
             let node = AVAudioPlayerNode()
             engine.attach(node)
             guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                           sampleRate: 24000, channels: 1, interleaved: true)
-            else { return false }
+            else { return "fail" }
             engine.connect(node, to: engine.mainMixerNode, format: fmt)
+            let probe = SignalProbe()
+            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+                probe.feed(buffer)
+            }
             try engine.start()
             node.scheduleBuffer(Self.toneBuffer(freq: 440, rate: 24000, seconds: 0.6),
                                 at: nil, options: [], completionHandler: nil)
             node.play()
             try? await Task.sleep(nanoseconds: 800_000_000)
             let rendered = node.lastRenderTime != nil
+            let status: String
+            if probe.hadSignal {
+                status = "ok"
+            } else {
+                status = rendered ? "silent" : "norender"
+            }
             node.stop()
+            engine.mainMixerNode.removeTap(onBus: 0)
             engine.stop()
-            return rendered
+            return status
         } catch {
-            return false
+            return "fail"
         }
     }
 
