@@ -11,6 +11,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
     static let shared = SpeechPlayer()
 
     @Published var speakingMessageID: String?
+    /// 最近一次朗读/自检的诊断信息，显示在设置页，便于远程定位问题
+    @Published var lastDiag = ""
 
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
@@ -29,6 +31,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var scheduledUnplayed = 0
     private var bufferedSeconds: Double = 0
     private let startThresholdSeconds: Double = 0.5
+    private var diagChunks = 0
+    private var diagSeconds: Double = 0
 
     // 看门狗：引擎启动后若迟迟无声（lastRenderTime 为 nil），退回逐块 AVAudioPlayer
     private var scheduledItems: [(data: Data, buf: AVAudioPCMBuffer)] = []
@@ -83,6 +87,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             streamActive = true
             streamGotAudio = false
             pendingChunks.removeAll()
+            diagChunks = 0
+            diagSeconds = 0
+            lastDiag = "开始朗读：\(engine) 音色\(cosyVoice) 服务\(serverURL)"
             ttsTask = Task { [weak self] in
                 do {
                     let chunkHandler: (Data) -> Void = { [weak self] data in
@@ -109,6 +116,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     if self.streamGotAudio {
                         self.checkStreamFinish()  // 已播出一部分后中断：就此停止
                     } else {
+                        self.lastDiag = "朗读失败：\(error.localizedDescription)"
                         self.speakWithSystem(cleaned, messageID: messageID)
                     }
                 }
@@ -158,6 +166,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             return
         }
         if let buf = Self.pcmBuffer(fromWav: data) {
+            diagChunks += 1
+            diagSeconds += Double(buf.frameLength) / buf.format.sampleRate
+            lastDiag = "已收到音频 \(diagChunks) 块 / \(String(format: "%.1f", diagSeconds)) 秒"
             pendingBuffers.append((data, buf))
             bufferedSeconds += Double(buf.frameLength) / buf.format.sampleRate
             if audioEngine == nil && bufferedSeconds >= startThresholdSeconds {
@@ -167,9 +178,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     pendingBuffers.removeAll()
                     bufferedSeconds = 0
                     engineBroken = true
+                    lastDiag += "｜引擎启动失败→逐块播放"
                     playNextChunk()
                     return
                 }
+                lastDiag += "｜引擎已启动"
             }
             drainPendingBuffers()
             startFallbackWatchdogIfNeeded()
@@ -234,6 +247,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
             if node.lastRenderTime == nil,
                self.scheduledUnplayed > 0 || !self.pendingBuffers.isEmpty {
                 self.fallbackToAVAudioPlayer()
+                self.lastDiag += "｜引擎无声→已转逐块播放"
             }
         }
     }
@@ -307,6 +321,116 @@ final class SpeechPlayer: NSObject, ObservableObject {
         fallbackCheckTask?.cancel()
         fallbackCheckTask = nil
         speakingMessageID = nil
+    }
+
+    // MARK: - 扬声器自检
+
+    /// 扬声器自检：先用 AVAudioEngine 播一声（无缝路径），再用 AVAudioPlayer
+    /// 播一声（兜底路径），结果写入 lastDiag；是否真的听到靠人耳确认。
+    func runSpeakerSelfTest() {
+        stop()
+        configureAudioSessionForPlayback()
+        lastDiag = "自检：播放引擎提示音（第一声）…"
+        Task { @MainActor in
+            let engineOk = await self.playEngineBeep()
+            self.lastDiag = "自检：引擎提示音\(engineOk ? "已正常渲染" : "未渲染")；播放播放器提示音（第二声）…"
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let playerOk = self.playPlayerBeep()
+            self.lastDiag = "自检完成：引擎\(engineOk ? "✓" : "✗") 播放器\(playerOk ? "✓" : "✗")。听到几声？"
+        }
+    }
+
+    private func playEngineBeep() async -> Bool {
+        do {
+            let engine = AVAudioEngine()
+            let node = AVAudioPlayerNode()
+            engine.attach(node)
+            guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                          sampleRate: 24000, channels: 1, interleaved: true)
+            else { return false }
+            engine.connect(node, to: engine.mainMixerNode, format: fmt)
+            try engine.start()
+            node.scheduleBuffer(Self.toneBuffer(freq: 440, rate: 24000, seconds: 0.6), at: nil)
+            node.play()
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let rendered = node.lastRenderTime != nil
+            node.stop()
+            engine.stop()
+            return rendered
+        } catch {
+            return false
+        }
+    }
+
+    private func playPlayerBeep() -> Bool {
+        do {
+            let player = try AVAudioPlayer(data: Self.toneWav(freq: 660, rate: 24000, seconds: 0.6))
+            player.prepareToPlay()
+            audioPlayer = player
+            return player.play()
+        } catch {
+            lastDiag += "｜播放器错误：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private static func toneBuffer(freq: Double, rate: Double, seconds: Double) -> AVAudioPCMBuffer {
+        let frames = Int(rate * seconds)
+        let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                sampleRate: rate, channels: 1, interleaved: true)!
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frames))!
+        buf.frameLength = AVAudioFrameCount(frames)
+        if let ch = buf.int16ChannelData {
+            let dst = ch.pointee
+            for i in 0..<frames {
+                let fadeIn = min(1.0, Double(i) / (rate * 0.02))
+                let fadeOut = min(1.0, Double(frames - i) / (rate * 0.05))
+                let sample = sin(2 * .pi * freq * Double(i) / rate) * fadeIn * fadeOut
+                dst[i] = Int16(sample * 12000)
+            }
+        }
+        return buf
+    }
+
+    private static func toneWav(freq: Double, rate: Double, seconds: Double) -> Data {
+        let frames = Int(rate * seconds)
+        var pcm = [UInt8]()
+        pcm.reserveCapacity(frames * 2)
+        for i in 0..<frames {
+            let fadeIn = min(1.0, Double(i) / (rate * 0.02))
+            let fadeOut = min(1.0, Double(frames - i) / (rate * 0.05))
+            let sample = sin(2 * .pi * freq * Double(i) / rate) * fadeIn * fadeOut
+            let v = Int16(sample * 12000)
+            pcm.append(UInt8(truncatingIfNeeded: v & 0xFF))
+            pcm.append(UInt8(truncatingIfNeeded: (v >> 8) & 0xFF))
+        }
+        var hdr = [UInt8]()
+        hdr += Array("RIFF".utf8)
+        appendLE32(&hdr, UInt32(36 + frames * 2))
+        hdr += Array("WAVE".utf8)
+        hdr += Array("fmt ".utf8)
+        appendLE32(&hdr, 16)
+        appendLE16(&hdr, 1)
+        appendLE16(&hdr, 1)
+        appendLE32(&hdr, UInt32(rate))
+        appendLE32(&hdr, UInt32(rate * 2))
+        appendLE16(&hdr, 2)
+        appendLE16(&hdr, 16)
+        hdr += Array("data".utf8)
+        appendLE32(&hdr, UInt32(frames * 2))
+        return Data(hdr + pcm)
+    }
+
+    private static func appendLE32(_ a: inout [UInt8], _ v: UInt32) {
+        a.append(UInt8(truncatingIfNeeded: v))
+        a.append(UInt8(truncatingIfNeeded: v >> 8))
+        a.append(UInt8(truncatingIfNeeded: v >> 16))
+        a.append(UInt8(truncatingIfNeeded: v >> 24))
+    }
+
+    private static func appendLE16(_ a: inout [UInt8], _ v: UInt16) {
+        a.append(UInt8(truncatingIfNeeded: v))
+        a.append(UInt8(truncatingIfNeeded: v >> 8))
     }
 
     private func playAudioData(_ data: Data, messageID: String, fallbackText: String) {

@@ -189,6 +189,7 @@ struct SettingsView: View {
                 Text("默认连接 https://fuxina.com:9102 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                ttsDiagBlock
             }
             if settings.settings.ttsEngine == "qwen3" {
                 TextField("留空则使用 https://fuxina.com:9103", text: $settings.settings.ttsServerURLQwen)
@@ -228,6 +229,24 @@ struct SettingsView: View {
                 Text("默认连接 https://fuxina.com:9103 上的自建 Qwen3-TTS-0.6B 服务（9 个内置音色）；也可填自己的服务地址。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                ttsDiagBlock
+            }
+        }
+    }
+
+    /// 朗读诊断信息 + 扬声器自检（两个 TTS 引擎区块共用）
+    private var ttsDiagBlock: some View {
+        Group {
+            if !speech.lastDiag.isEmpty {
+                Text(speech.lastDiag)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Button {
+                speech.runSpeakerSelfTest()
+            } label: {
+                Label("扬声器自检", systemImage: "speaker.wave.2.circle")
+                    .font(.footnote)
             }
         }
     }
@@ -296,6 +315,9 @@ struct SettingsView: View {
 
     private var aboutSection: some View {
         Section("关于") {
+            Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")（构建 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?")）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Text("API Key 存放在 iOS 钥匙串中，对话与设置保存在本机。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
