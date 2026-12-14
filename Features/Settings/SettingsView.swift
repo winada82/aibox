@@ -474,6 +474,8 @@ struct ProviderEditorView: View {
                         ForEach(filteredModels, id: \.self) { option in
                             Button {
                                 toggleSelection(option)
+                                // 点选即设为该服务商的模型：保存按钮不再因模型名称为空而置灰
+                                model = option
                             } label: {
                                 HStack {
                                     Text(option)

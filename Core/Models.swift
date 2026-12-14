@@ -160,6 +160,7 @@ struct AppSettings: Codable {
         ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
         ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
         ttsServerURL = try container.decodeIfPresent(String.self, forKey: .ttsServerURL) ?? ""
+        ttsServerURLQwen = try container.decodeIfPresent(String.self, forKey: .ttsServerURLQwen) ?? ""
     }
 
     static func makeDefault() -> AppSettings {

@@ -12,6 +12,7 @@ struct ModelPickerSheet: View {
     @State private var fetching = false
     @State private var fetchError: String?
     @State private var modelFilter = ""
+    @State private var customModel = ""
 
     private var provider: ProviderProfile? {
         settings.settings.activeProvider
@@ -140,6 +141,20 @@ struct ModelPickerSheet: View {
                     } label: {
                         Label("恢复服务商默认模型", systemImage: "arrow.uturn.backward")
                     }
+                }
+
+                Section("自定义模型") {
+                    TextField("手动输入模型名称", text: $customModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("保存并使用") {
+                        let trimmed = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        chat.setModel(trimmed, for: conversationID)
+                        dismiss()
+                    }
+                    .disabled(customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .font(.callout)
                 }
 
                 Section {
