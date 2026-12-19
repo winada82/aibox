@@ -123,13 +123,9 @@ struct AppSettings: Codable {
     var promptTemplates: [PromptTemplate] = []
     var ttsEngine: String = "edge"
     var ttsVoice: String = "zh-CN-XiaoxiaoNeural"
-    /// 自部署 CosyVoice2 服务地址（OpenAI 兼容 /v1/audio/speech）
-    var ttsServerURL: String = ""
-    /// 自部署 Qwen3-TTS 服务地址（OpenAI 兼容 /v1/audio/speech）
-    var ttsServerURLQwen: String = ""
 
     private enum CodingKeys: String, CodingKey {
-        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL, ttsServerURLQwen
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice
     }
 
     init(providers: [ProviderProfile],
@@ -138,8 +134,7 @@ struct AppSettings: Codable {
          globalSystemPrompt: String = "",
          promptTemplates: [PromptTemplate] = [],
          ttsEngine: String = "edge",
-         ttsVoice: String = "zh-CN-XiaoxiaoNeural",
-         ttsServerURL: String = "") {
+         ttsVoice: String = "zh-CN-XiaoxiaoNeural") {
         self.providers = providers
         self.activeProviderID = activeProviderID
         self.temperature = temperature
@@ -147,7 +142,6 @@ struct AppSettings: Codable {
         self.promptTemplates = promptTemplates
         self.ttsEngine = ttsEngine
         self.ttsVoice = ttsVoice
-        self.ttsServerURL = ttsServerURL
     }
 
     init(from decoder: Decoder) throws {
@@ -159,8 +153,14 @@ struct AppSettings: Codable {
         promptTemplates = try container.decodeIfPresent([PromptTemplate].self, forKey: .promptTemplates) ?? []
         ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
         ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
-        ttsServerURL = try container.decodeIfPresent(String.self, forKey: .ttsServerURL) ?? ""
-        ttsServerURLQwen = try container.decodeIfPresent(String.self, forKey: .ttsServerURLQwen) ?? ""
+        // 自部署 TTS 服务已下线：旧配置里的 cosyvoice/qwen3 引擎回退到 Edge 神经网络音色
+        if ttsEngine != "edge", ttsEngine != "system" {
+            ttsEngine = "edge"
+        }
+        if ttsEngine == "edge",
+           !EdgeTTS.voiceOptions.contains(where: { $0.id == ttsVoice }) {
+            ttsVoice = "zh-CN-XiaoxiaoNeural"
+        }
     }
 
     static func makeDefault() -> AppSettings {
