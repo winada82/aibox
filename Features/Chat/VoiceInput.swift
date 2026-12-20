@@ -19,6 +19,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private var stoppedIntentionally = false
     private var finalText = ""
     private var finalContinuation: CheckedContinuation<Void, Never>?
+    /// 识别任务代号：每次 start/stop 递增；旧任务的迟到回调（取消/结束后才到达）
+    /// 一律丢弃，避免污染新会话（连环误重启会让麦克风形同虚设）
+    private var taskGeneration = 0
 
     /// 申请麦克风与语音识别权限
     func requestPermission() async -> Bool {
@@ -62,6 +65,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
         errorMessage = nil
         stopRecognition()
         stoppedIntentionally = false
+        taskGeneration += 1
+        let taskGen = taskGeneration
         self.onTaskFinished = onTaskFinished
 
         // 录音通道：麦克风 + 外放（不走听筒）
@@ -134,6 +139,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, _ in
             guard let self else { return }
+            guard taskGen == self.taskGeneration else { return }
             guard let result else {
                 // 任务意外结束（超时/出错）：非主动停止时通知外部（自动对话用于重启监听）
                 Task { @MainActor in
@@ -198,6 +204,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     }
 
     private func stopRecognition() {
+        taskGeneration += 1
         stoppedIntentionally = true
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()

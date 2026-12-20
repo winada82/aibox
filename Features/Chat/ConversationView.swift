@@ -33,6 +33,7 @@ struct ConversationView: View {
     @State private var bargeUserText = ""
     @State private var lastBargeNorm = ""
     @State private var lastBargeRaw = ""
+    @State private var lastBargeDiag = Date.distantPast
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -686,6 +687,7 @@ struct ConversationView: View {
             startAutoListening(delay: 0.3)
             return
         }
+        DiagReport.send("auto-send text=<\(text.prefix(30))>")
         let attachments = pendingAttachments
         chat.send(text: text, attachments: attachments, in: conversationID)
         draft = ""
@@ -701,8 +703,9 @@ struct ConversationView: View {
     // MARK: - 朗读打断（barge-in）：自动模式朗读期间麦克风常开，说话即打断
 
     /// 朗读开始时启动打断监听：沿用普通拾音会话（扬声器输出，不走通话通道），
-    /// 朗读音频在同一会话下播放；回声用严格的文字过滤——只有朗读内容之外的新文字才当作用户说话
-    private func startBargeInListening() {
+    /// 朗读音频在同一会话下播放；回声用严格的文字过滤——只有朗读内容之外的新文字才当作用户说话。
+    /// 启动失败不再静默：上报服务器 + 自动重试（音频路由切换常需数百毫秒），仍失败则明确提示用户
+    private func startBargeInListening(attempt: Int = 1) {
         autoListenGeneration += 1
         let generation = autoListenGeneration
         lastTranscriptChange = Date()
@@ -712,13 +715,27 @@ struct ConversationView: View {
             onTaskFinished: { _ in
                 // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
                 // 已打断（turnState 已变）或朗读已结束则不再重启
+                DiagReport.send("barge-task-end attempt=\(attempt) state=\(turnState)")
                 guard turnState == .speaking, generation == autoListenGeneration else { return }
                 lastBargeNorm = ""
                 lastBargeRaw = ""
                 startBargeInListening()
             })
         if voice.isRecording {
+            DiagReport.send("barge-mic-ok attempt=\(attempt)")
             startAutoWatchdog(generation: generation)
+        } else {
+            let err = voice.errorMessage ?? "unknown"
+            DiagReport.send("barge-mic-fail attempt=\(attempt) err=\(err)")
+            if attempt < 3 && turnState == .speaking {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard turnState == .speaking else { return }
+                    startBargeInListening(attempt: attempt + 1)
+                }
+            } else {
+                chat.errorMessage = "朗读期间麦克风启动失败：\(err)。可点按圆圈跳过朗读。"
+            }
         }
     }
 
@@ -743,7 +760,16 @@ struct ConversationView: View {
 
         if turnState == .speaking {
             // 朗读中：过滤掉朗读回声，只有真实人声才打断
-            guard !isEchoDelta(normDelta, spoken: spoken) else { return }
+            let echo = isEchoDelta(normDelta, spoken: spoken)
+            if echo {
+                // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
+                if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
+                    lastBargeDiag = Date()
+                    DiagReport.send("barge-echo delta=<\(normDelta.prefix(16))> tx=<\(raw.prefix(24))>")
+                }
+                return
+            }
+            DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
             // 立即停朗读并转入监听：speakingMessageID 置 nil 时 onChange 不会重启监听，
             // 当前识别会话保持不中断，用户可以继续把话说完
             turnState = .listening
@@ -763,6 +789,10 @@ struct ConversationView: View {
         }
         bargeUserText += rawDelta
         liveText = bargeUserText
+        if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
+            lastBargeDiag = Date()
+            DiagReport.send("barge-user text=<\(bargeUserText.prefix(32))>")
+        }
     }
 
     /// 只保留文字/数字（含中文），用于与朗读文本做模糊比对
@@ -810,6 +840,7 @@ struct ConversationView: View {
                 lastBargeNorm = ""
                 lastBargeRaw = ""
                 if autoModeEnabled {
+                    DiagReport.send("barge-begin chars=\(cleaned.count)")
                     startBargeInListening()
                 }
                 // 自动模式：朗读保持在拾音会话下播放（扬声器输出），朗读期间可实时语音打断
