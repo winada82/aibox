@@ -61,7 +61,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 自动对话模式据此重启监听，实现免按键持续对话
     func start(onTranscript: @escaping (String) -> Void,
                onSilence: (() -> Void)? = nil,
-               onTaskFinished: ((String) -> Void)? = nil) {
+               onTaskFinished: ((String) -> Void)? = nil,
+               onLevel: ((Float) -> Void)? = nil) {
         errorMessage = nil
         stopRecognition()
         stoppedIntentionally = false
@@ -106,9 +107,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
             inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
+        var lastLevelReport = Date().timeIntervalSince1970
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             request.append(buffer)
-            guard let onSilence else { return }
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
@@ -117,9 +118,21 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 sum += abs(channelData[index])
             }
             let averageAmplitude = sum / Float(frameLength)
-            if detector.feed(averageAmplitude: averageAmplitude) {
+            if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
                 DispatchQueue.main.async {
                     onSilence()
+                }
+            }
+            if let onLevel {
+                // 电平节流上报（0.5 秒一次，音频线程 → 主线程）：
+                // 远程诊断「麦克风到底有没有在收声」的关键数据
+                let now = Date().timeIntervalSince1970
+                if now - lastLevelReport >= 0.5 {
+                    lastLevelReport = now
+                    let level = averageAmplitude
+                    DispatchQueue.main.async {
+                        onLevel(level)
+                    }
                 }
             }
         }

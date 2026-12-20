@@ -36,6 +36,10 @@ struct ConversationView: View {
     @State private var lastBargeDiag = Date.distantPast
     @State private var interruptedSpoken = ""
     @State private var didBargeInterrupt = false
+    @State private var lastBargeTx = Date.distantPast
+    @State private var bargeHadTx = false
+    @State private var bargeStartedAt = Date()
+    @State private var bargeLastLevelDiag = Date.distantPast
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -689,11 +693,10 @@ struct ConversationView: View {
             startAutoListening(delay: 0.3)
             return
         }
-        // 双保险：打断后发送前，若文字大部分来自刚才的朗读内容，判定为残留回声，丢弃不发
-        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 3 {
-            let spokenChars = Set(interruptedSpoken)
-            let hits = text.filter { spokenChars.contains($0) }.count
-            if Double(hits) / Double(text.count) >= 0.7 {
+        // 双保险：打断后发送前，若文字与朗读内容三元组重合度过高，判定为残留回声，丢弃不发。
+        //（build 16 的字级判据已放弃：长朗读的原文覆盖大部分常用字，会误丢真人说的话）
+        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
+            if gramOverlap(text, interruptedSpoken) >= 0.35 {
                 DiagReport.send("barge-discard text=<\(text.prefix(30))>")
                 didBargeInterrupt = false
                 interruptedSpoken = ""
@@ -726,9 +729,25 @@ struct ConversationView: View {
         autoListenGeneration += 1
         let generation = autoListenGeneration
         lastTranscriptChange = Date()
+        lastBargeTx = Date()
+        bargeHadTx = false
+        bargeStartedAt = Date()
         voice.start(
-            onTranscript: { text in handleBargeInTranscript(text, generation: generation) },
+            onTranscript: { text in
+                lastBargeTx = Date()
+                bargeHadTx = true
+                handleBargeInTranscript(text, generation: generation)
+            },
             onSilence: nil,
+            onLevel: { level in
+                // 电平遥测：朗读期间每 2 秒上报一次麦克风电平，
+                // 服务器端可判断「识别器失聪时麦克风到底有没有在收声」
+                guard turnState == .speaking else { return }
+                if Date().timeIntervalSince(bargeLastLevelDiag) >= 2.0 {
+                    bargeLastLevelDiag = Date()
+                    DiagReport.send(String(format: "barge-lvl %.4f", level))
+                }
+            },
             onTaskFinished: { _ in
                 // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
                 // 已打断（turnState 已变）或朗读已结束则不再重启
@@ -741,6 +760,7 @@ struct ConversationView: View {
         if voice.isRecording {
             DiagReport.send("barge-mic-ok attempt=\(attempt)")
             startAutoWatchdog(generation: generation)
+            startBargeStallWatchdog(generation: generation)
         } else {
             let err = voice.errorMessage ?? "unknown"
             DiagReport.send("barge-mic-fail attempt=\(attempt) err=\(err)")
@@ -752,6 +772,30 @@ struct ConversationView: View {
                 }
             } else {
                 chat.errorMessage = "朗读期间麦克风启动失败：\(err)。可点按圆圈跳过朗读。"
+            }
+        }
+    }
+
+    /// 朗读打断监听「失聪」自愈：识别器长时间不再输出文字（系统/引擎/网络异常）时
+    /// 重建监听会话。有过输出后 12 秒无文字、或从头到尾 20 秒无任何文字才触发，
+    /// 每轮监听最多自愈一次，避免朗读安静段落误触发
+    private func startBargeStallWatchdog(generation: Int) {
+        Task { @MainActor in
+            var restarted = false
+            while true {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { return }
+                guard generation == autoListenGeneration else { return }
+                guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
+                guard !restarted else { return }
+                let sinceTx = Date().timeIntervalSince(lastBargeTx)
+                let sinceStart = Date().timeIntervalSince(bargeStartedAt)
+                let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)
+                guard stalled else { continue }
+                restarted = true
+                DiagReport.send("barge-stall-restart hadTx=\(bargeHadTx) silence=\(Int(sinceTx))s")
+                startBargeInListening()
+                return
             }
         }
     }
@@ -832,23 +876,26 @@ struct ConversationView: View {
             // 两个字无法做重合度分析，按回声处理
             return true
         }
-        // 字级重合：识别走样的朗读回声大多数字仍与原文相同
-        //（实测：原文"…阿里巴巴集团…"被识别成"我是岿人阿里巴巴集"，8/9 字命中）
-        var charHits = 0
-        for ch in delta where spoken.contains(ch) { charHits += 1 }
-        if Double(charHits) / Double(delta.count) >= 0.75 { return true }
+        // 阈值 0.5 → 0.3：真机实测走样回声的三元组重合度约 0.43，0.5 拦不住；
+        // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤。
+        //（build 16 的字级重合规则已移除：长朗读文本覆盖大量常用字，
+        //  会把真人声音也一并误杀——真机实测导致"朗读中无法拾音"）
+        return gramOverlap(delta, spoken) >= 0.3
+    }
+
+    /// 三元组重合度：a 的每 3 字片段出现在 b 中的比例
+    private func gramOverlap(_ a: String, _ b: String) -> Double {
+        guard a.count >= 3, !b.isEmpty else { return 0 }
         var hits = 0
         var total = 0
-        var start = delta.startIndex
-        while let end = delta.index(start, offsetBy: 3, limitedBy: delta.endIndex) {
+        var start = a.startIndex
+        while let end = a.index(start, offsetBy: 3, limitedBy: a.endIndex) {
             total += 1
-            if spoken.contains(String(delta[start..<end])) { hits += 1 }
-            start = delta.index(after: start)
+            if b.contains(String(a[start..<end])) { hits += 1 }
+            start = a.index(after: start)
         }
-        guard total > 0 else { return false }
-        // 阈值 0.5 → 0.3：真机实测走样回声的三元组重合度约 0.43，0.5 拦不住；
-        // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤
-        return Double(hits) / Double(total) >= 0.3
+        guard total > 0 else { return 0 }
+        return Double(hits) / Double(total)
     }
 
     private func handleStreamStateChanged(_ newValue: String?) {
