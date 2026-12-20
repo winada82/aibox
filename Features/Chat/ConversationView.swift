@@ -27,6 +27,8 @@ struct ConversationView: View {
     private enum VoiceTurnState { case idle, listening, thinking, speaking, ready }
     @State private var voiceMode = false
     @AppStorage("voiceAutoMode") private var autoModeEnabled = false
+    @State private var lastTranscriptChange = Date()
+    @State private var autoListenGeneration = 0
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -308,6 +310,7 @@ struct ConversationView: View {
                 if on {
                     startAutoListening()
                 } else {
+                    autoListenGeneration += 1
                     if voice.isRecording { voice.stop() }
                     if turnState == .listening {
                         liveText = ""
@@ -599,7 +602,10 @@ struct ConversationView: View {
     /// 开始一轮自动监听；延迟等待音频会话从朗读切回录音
     private func startAutoListening(delay: TimeInterval = 0.5) {
         guard voiceMode, autoModeEnabled else { return }
+        autoListenGeneration += 1
+        let generation = autoListenGeneration
         liveText = ""
+        lastTranscriptChange = Date()
         turnState = .listening
         Task {
             let ok = await voice.requestPermission()
@@ -614,13 +620,18 @@ struct ConversationView: View {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
             await MainActor.run {
-                guard voiceMode, autoModeEnabled, turnState == .listening else { return }
+                guard voiceMode, autoModeEnabled, turnState == .listening,
+                      generation == autoListenGeneration else { return }
                 voice.start(
                     onTranscript: { text in
+                        if text != liveText {
+                            lastTranscriptChange = Date()
+                        }
                         liveText = text
                     },
                     onSilence: {
-                        Task {
+                        // 显式切回主线程：stopAndWaitFinal/handleAutoUtterance 都改 UI 状态
+                        Task { @MainActor in
                             let final = await voice.stopAndWaitFinal()
                             handleAutoUtterance(final.isEmpty ? liveText : final)
                         }
@@ -632,15 +643,37 @@ struct ConversationView: View {
                 if !voice.isRecording {
                     chat.errorMessage = voice.errorMessage ?? "麦克风启动失败，请重试。"
                     turnState = .ready
+                } else {
+                    startAutoWatchdog(generation: generation)
                 }
             }
         }
     }
 
-    /// 一句话结束（静音检测/识别任务结束）：有内容则发送，没有则继续听
+    /// 文字稳定看门狗：识别文字连续 2 秒没有变化 → 视为说完，自动发送。
+    /// 不依赖音频能量，环境嘈杂、静音检测失灵时的兜底触发
+    private func startAutoWatchdog(generation: Int) {
+        Task { @MainActor in
+            while true {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if Task.isCancelled { return }
+                guard generation == autoListenGeneration else { return }
+                guard voiceMode, autoModeEnabled, turnState == .listening else { return }
+                let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                if Date().timeIntervalSince(lastTranscriptChange) >= 2.0 {
+                    handleAutoUtterance(text)
+                    return
+                }
+            }
+        }
+    }
+
+    /// 一句话结束（静音检测/文字看门狗/识别任务结束）：有内容则发送，没有则继续听
     private func handleAutoUtterance(_ raw: String) {
         guard voiceMode, autoModeEnabled, turnState == .listening else { return }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        autoListenGeneration += 1
         voice.stop()
         guard !text.isEmpty else {
             // 没听到内容，继续监听下一句
@@ -681,6 +714,7 @@ struct ConversationView: View {
         turnState = .idle
         pulseScale = 1.0
         isHolding = false
+        autoListenGeneration += 1
         voice.stop()
         speechPlayer.stop()
     }

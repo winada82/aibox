@@ -106,12 +106,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
             guard let onSilence else { return }
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
-            var maxAmplitude: Float = 0
+            guard frameLength > 0 else { return }
+            var sum: Float = 0
             for index in 0..<frameLength {
-                let value = abs(channelData[index])
-                if value > maxAmplitude { maxAmplitude = value }
+                sum += abs(channelData[index])
             }
-            if detector.feed(amplitude: maxAmplitude) {
+            let averageAmplitude = sum / Float(frameLength)
+            if detector.feed(averageAmplitude: averageAmplitude) {
                 DispatchQueue.main.async {
                     onSilence()
                 }
@@ -219,14 +220,16 @@ final class SilenceDetector: @unchecked Sendable {
     private var lastSpeechDate = Date.distantPast
     private var hasSpeech = false
     private var fired = false
-    private let silenceThreshold: TimeInterval = 1.4
-    private let amplitudeThreshold: Float = 0.008
+    private let silenceThreshold: TimeInterval = 1.2
+    /// 平均绝对振幅阈值：语音约 0.02-0.1，环境噪声约 0.001-0.005；
+    /// 用平均值而非最大值，避免单个噪声尖峰一直重置静音计时
+    private let amplitudeThreshold: Float = 0.01
 
-    func feed(amplitude: Float) -> Bool {
+    func feed(averageAmplitude: Float) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !fired else { return false }
-        if amplitude > amplitudeThreshold {
+        if averageAmplitude > amplitudeThreshold {
             hasSpeech = true
             lastSpeechDate = Date()
             return false
