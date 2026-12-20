@@ -29,7 +29,6 @@ struct ConversationView: View {
     @AppStorage("voiceAutoMode") private var autoModeEnabled = false
     @State private var lastTranscriptChange = Date()
     @State private var autoListenGeneration = 0
-    @State private var bargeInSpokenText = ""
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -395,7 +394,7 @@ struct ConversationView: View {
             return autoModeEnabled ? "自动对话中… 直接说话，停顿后自动发送" : "在听… 说完会自动发送"
         case .thinking: return "思考中…"
         case .speaking:
-            return autoModeEnabled ? "朗读中… 直接说话即可打断" : "朗读中… 按住“按住说话”可打断"
+            return autoModeEnabled ? "朗读中… 点按圆圈跳过，读完自动继续听" : "朗读中… 按住“按住说话”可打断"
         case .ready:
             return autoModeEnabled ? "自动对话已暂停，打开开关继续" : "按住“按住说话”开始对话，松开自动发送"
         case .idle: return ""
@@ -659,11 +658,7 @@ struct ConversationView: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 if Task.isCancelled { return }
                 guard generation == autoListenGeneration else { return }
-                guard voiceMode, autoModeEnabled else { return }
-                // 打断监听阶段：TTS 播放中 turnState 仍为 .speaking，不退出，等打断完成
-                guard turnState == .listening else { continue }
-                // 朗读进行中不触发发送，避免把 TTS 回声文字当成用户发言
-                guard speechPlayer.speakingMessageID == nil else { continue }
+                guard voiceMode, autoModeEnabled, turnState == .listening else { return }
                 let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
                 if Date().timeIntervalSince(lastTranscriptChange) >= 2.0 {
@@ -697,79 +692,6 @@ struct ConversationView: View {
         }
     }
 
-    // MARK: - 朗读打断（barge-in）：朗读期间麦克风常开，说话即打断并发送
-
-    /// 朗读开始时启动打断监听：voiceChat 模式启用系统回声消除，防止把 TTS 自己的声音当成用户输入
-    private func startBargeInListening() {
-        autoListenGeneration += 1
-        let generation = autoListenGeneration
-        Task { @MainActor in
-            guard voiceMode, autoModeEnabled, turnState == .speaking,
-                  generation == autoListenGeneration else { return }
-            voice.start(
-                onTranscript: { text in handleBargeInTranscript(text) },
-                onSilence: nil,
-                onTaskFinished: { _ in
-                    // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
-                    // 已打断（turnState 已变）或朗读已结束则不再重启
-                    guard turnState == .speaking, speechPlayer.speakingMessageID != nil else { return }
-                    startBargeInListening()
-                },
-                voiceChat: true)
-            if voice.isRecording {
-                startAutoWatchdog(generation: generation)
-            }
-        }
-    }
-
-    /// 打断监听回调：朗读中过滤 TTS 回声，真实人声 → 立即停朗读，继续听完整句后自动发送
-    private func handleBargeInTranscript(_ text: String) {
-        guard voiceMode, autoModeEnabled else { return }
-        // 已打断或朗读已结束：按普通监听处理，刷新文字与看门狗计时，等停顿后自动发送
-        if speechPlayer.speakingMessageID == nil || turnState != .speaking {
-            if text != liveText {
-                lastTranscriptChange = Date()
-            }
-            liveText = text
-            return
-        }
-        guard isBargeInUserSpeech(text) else { return }
-        // 先切到 .listening 再停朗读：speakingMessageID 置 nil 时 onChange 不会重启监听，
-        // 当前 voiceChat 识别会话保持不中断，用户可以继续把话说完
-        turnState = .listening
-        liveText = text
-        bargeInSpokenText = ""
-        speechPlayer.stop()
-    }
-
-    /// 只保留文字/数字（含中文），用于与朗读文本做模糊比对
-    private func normalizeForEchoFilter(_ text: String) -> String {
-        String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-    }
-
-    /// 判断识别文字是否为真实用户说话（而非 TTS 朗读回声）
-    private func isBargeInUserSpeech(_ raw: String) -> Bool {
-        let norm = normalizeForEchoFilter(raw)
-        guard norm.count >= 2 else { return false }
-        let spoken = normalizeForEchoFilter(bargeInSpokenText)
-        if spoken.isEmpty { return true }
-        // 完全落在朗读文本内：纯回声
-        if spoken.contains(norm) { return false }
-        // 回声残留与用户插话混杂：与朗读文本 4-gram 重合度过高仍视为回声
-        if norm.count >= 4 {
-            var hits = 0
-            var total = 0
-            var start = norm.startIndex
-            while let end = norm.index(start, offsetBy: 4, limitedBy: norm.endIndex) {
-                total += 1
-                if spoken.contains(String(norm[start..<end])) { hits += 1 }
-                start = norm.index(after: start)
-            }
-            if total > 0, Double(hits) / Double(total) >= 0.6 { return false }
-        }
-        return true
-    }
-
     private func handleStreamStateChanged(_ newValue: String?) {
         guard voiceMode, turnState == .thinking, newValue == nil else { return }
         if let conv = chat.conversation(with: conversationID),
@@ -780,11 +702,7 @@ struct ConversationView: View {
             let cleaned = SpeechPlayer.cleanForSpeech(last.content)
             if !cleaned.isEmpty {
                 turnState = .speaking
-                bargeInSpokenText = cleaned
                 speechPlayer.toggleSpeak(last.content, messageID: last.id)
-                if autoModeEnabled {
-                    startBargeInListening()
-                }
                 return
             }
         }

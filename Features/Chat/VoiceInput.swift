@@ -58,24 +58,15 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 自动对话模式据此重启监听，实现免按键持续对话
     func start(onTranscript: @escaping (String) -> Void,
                onSilence: (() -> Void)? = nil,
-               onTaskFinished: ((String) -> Void)? = nil,
-               voiceChat: Bool = false) {
+               onTaskFinished: ((String) -> Void)? = nil) {
         errorMessage = nil
         stopRecognition()
         stoppedIntentionally = false
         self.onTaskFinished = onTaskFinished
 
         // 录音通道：麦克风 + 外放（不走听筒）
-        // voiceChat=true：启用系统语音处理（回声消除/降噪），用于朗读时打断监听，
-        // 防止麦克风把 TTS 自己的声音听进去
         let recordSession = AVAudioSession.sharedInstance()
-        if voiceChat {
-            try? recordSession.setCategory(.playAndRecord, mode: .voiceChat,
-                                           options: [.defaultToSpeaker, .allowBluetooth])
-        } else {
-            try? recordSession.setCategory(.playAndRecord, mode: .default,
-                                           options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
-        }
+        try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
         try? recordSession.setActive(true)
 
         let locale = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer(locale: Locale.current)
