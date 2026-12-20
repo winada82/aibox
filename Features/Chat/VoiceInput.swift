@@ -139,8 +139,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
             tapInstalled = false
         }
         let probe = micProbe
+        let box = requestBox
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
-            requestBox.append(buffer)
+            box.append(buffer)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
@@ -259,8 +260,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     }
 
     private func removeEngineRestartObserver() {
-        if let engineRestartObserver {
-            NotificationCenter.default.removeObserver(engineRestartObserver)
+        if let observer = engineRestartObserver {
+            NotificationCenter.default.removeObserver(observer)
             engineRestartObserver = nil
         }
     }
