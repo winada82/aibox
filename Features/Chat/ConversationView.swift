@@ -29,6 +29,10 @@ struct ConversationView: View {
     @AppStorage("voiceAutoMode") private var autoModeEnabled = false
     @State private var lastTranscriptChange = Date()
     @State private var autoListenGeneration = 0
+    @State private var bargeInSpokenText = ""
+    @State private var bargeUserText = ""
+    @State private var lastBargeNorm = ""
+    @State private var lastBargeRaw = ""
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -394,7 +398,7 @@ struct ConversationView: View {
             return autoModeEnabled ? "自动对话中… 直接说话，停顿后自动发送" : "在听… 说完会自动发送"
         case .thinking: return "思考中…"
         case .speaking:
-            return autoModeEnabled ? "朗读中… 点按圆圈跳过，读完自动继续听" : "朗读中… 按住“按住说话”可打断"
+            return autoModeEnabled ? "朗读中… 直接说话即可打断" : "朗读中… 按住“按住说话”可打断"
         case .ready:
             return autoModeEnabled ? "自动对话已暂停，打开开关继续" : "按住“按住说话”开始对话，松开自动发送"
         case .idle: return ""
@@ -658,7 +662,9 @@ struct ConversationView: View {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 if Task.isCancelled { return }
                 guard generation == autoListenGeneration else { return }
-                guard voiceMode, autoModeEnabled, turnState == .listening else { return }
+                guard voiceMode, autoModeEnabled else { return }
+                // 朗读打断监听阶段 turnState 仍为 .speaking：不退出，等打断完成
+                guard turnState == .listening else { continue }
                 let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
                 if Date().timeIntervalSince(lastTranscriptChange) >= 2.0 {
@@ -692,6 +698,103 @@ struct ConversationView: View {
         }
     }
 
+    // MARK: - 朗读打断（barge-in）：自动模式朗读期间麦克风常开，说话即打断
+
+    /// 朗读开始时启动打断监听：沿用普通拾音会话（扬声器输出，不走通话通道），
+    /// 朗读音频在同一会话下播放；回声用严格的文字过滤——只有朗读内容之外的新文字才当作用户说话
+    private func startBargeInListening() {
+        autoListenGeneration += 1
+        let generation = autoListenGeneration
+        lastTranscriptChange = Date()
+        voice.start(
+            onTranscript: { text in handleBargeInTranscript(text, generation: generation) },
+            onSilence: nil,
+            onTaskFinished: { _ in
+                // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
+                // 已打断（turnState 已变）或朗读已结束则不再重启
+                guard turnState == .speaking, generation == autoListenGeneration else { return }
+                lastBargeNorm = ""
+                lastBargeRaw = ""
+                startBargeInListening()
+            })
+        if voice.isRecording {
+            startAutoWatchdog(generation: generation)
+        }
+    }
+
+    /// 打断监听回调：增量文字过滤——只有朗读文本之外的新内容才触发打断，
+    /// AI 自己的朗读声（哪怕识别得走样）不会被当作你说的话发送出去
+    private func handleBargeInTranscript(_ raw: String, generation: Int) {
+        guard voiceMode, autoModeEnabled, generation == autoListenGeneration else { return }
+        let spoken = normalizeForEchoFilter(bargeInSpokenText)
+        let norm = normalizeForEchoFilter(raw)
+
+        // 识别结果是累积的：先算出相对上一次的新增部分
+        var normDelta = norm
+        var rawDelta = raw
+        if !lastBargeNorm.isEmpty, norm.hasPrefix(lastBargeNorm) {
+            normDelta = String(norm.dropFirst(lastBargeNorm.count))
+        }
+        if !lastBargeRaw.isEmpty, raw.hasPrefix(lastBargeRaw) {
+            rawDelta = String(raw.dropFirst(lastBargeRaw.count))
+        }
+        lastBargeNorm = norm
+        lastBargeRaw = raw
+
+        if turnState == .speaking {
+            // 朗读中：过滤掉朗读回声，只有真实人声才打断
+            guard !isEchoDelta(normDelta, spoken: spoken) else { return }
+            // 立即停朗读并转入监听：speakingMessageID 置 nil 时 onChange 不会重启监听，
+            // 当前识别会话保持不中断，用户可以继续把话说完
+            turnState = .listening
+            bargeUserText = rawDelta
+            liveText = bargeUserText
+            bargeInSpokenText = ""
+            lastTranscriptChange = Date()
+            speechPlayer.stop()
+            return
+        }
+
+        // 打断之后：继续累积用户说的话（朗读已停、不再有回声），等停顿后看门狗自动发送
+        guard !rawDelta.isEmpty else { return }
+        let newText = (bargeUserText + rawDelta).trimmingCharacters(in: .whitespacesAndNewlines)
+        if newText != liveText {
+            lastTranscriptChange = Date()
+        }
+        bargeUserText += rawDelta
+        liveText = bargeUserText
+    }
+
+    /// 只保留文字/数字（含中文），用于与朗读文本做模糊比对
+    private func normalizeForEchoFilter(_ text: String) -> String {
+        String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    /// 判断新增的识别文字是否为朗读回声：落在朗读文本内 / 重合度过高 / 过短不可靠 → 回声
+    private func isEchoDelta(_ delta: String, spoken: String) -> Bool {
+        guard !delta.isEmpty else { return true }
+        guard !spoken.isEmpty else { return false }
+        if spoken.contains(delta) { return true }
+        if delta.count == 1 {
+            // 朗读中的单字：只认常见打断字，避免环境噪音误触发
+            return !["停", "别", "等", "住"].contains(delta)
+        }
+        if delta.count == 2 {
+            // 两个字无法做重合度分析，按回声处理
+            return true
+        }
+        var hits = 0
+        var total = 0
+        var start = delta.startIndex
+        while let end = delta.index(start, offsetBy: 3, limitedBy: delta.endIndex) {
+            total += 1
+            if spoken.contains(String(delta[start..<end])) { hits += 1 }
+            start = delta.index(after: start)
+        }
+        guard total > 0 else { return false }
+        return Double(hits) / Double(total) >= 0.5
+    }
+
     private func handleStreamStateChanged(_ newValue: String?) {
         guard voiceMode, turnState == .thinking, newValue == nil else { return }
         if let conv = chat.conversation(with: conversationID),
@@ -702,7 +805,16 @@ struct ConversationView: View {
             let cleaned = SpeechPlayer.cleanForSpeech(last.content)
             if !cleaned.isEmpty {
                 turnState = .speaking
-                speechPlayer.toggleSpeak(last.content, messageID: last.id)
+                bargeInSpokenText = cleaned
+                bargeUserText = ""
+                lastBargeNorm = ""
+                lastBargeRaw = ""
+                if autoModeEnabled {
+                    startBargeInListening()
+                }
+                // 自动模式：朗读保持在拾音会话下播放（扬声器输出），朗读期间可实时语音打断
+                speechPlayer.toggleSpeak(last.content, messageID: last.id,
+                                         keepAudioSession: autoModeEnabled)
                 return
             }
         }

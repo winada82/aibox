@@ -47,8 +47,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
         synthesizer.delegate = self
     }
 
-    /// 朗读某条消息；再点同一条则停止
-    func toggleSpeak(_ text: String, messageID: String) {
+    /// 朗读某条消息；再点同一条则停止。
+    /// keepAudioSession=true：不切换音频会话（打断监听期间在拾音会话下直接播放，保持扬声器输出）
+    func toggleSpeak(_ text: String, messageID: String, keepAudioSession: Bool = false) {
         if speakingMessageID == messageID {
             stop()
             return
@@ -57,7 +58,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
         let cleaned = Self.cleanForSpeech(text)
         guard !cleaned.isEmpty else { return }
 
-        configureAudioSessionForPlayback()
+        if !keepAudioSession {
+            configureAudioSessionForPlayback()
+        }
 
         let engine = SettingsStore.shared.settings.ttsEngine
         let voice = SettingsStore.shared.settings.ttsVoice
