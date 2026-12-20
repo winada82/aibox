@@ -34,6 +34,8 @@ struct ConversationView: View {
     @State private var lastBargeNorm = ""
     @State private var lastBargeRaw = ""
     @State private var lastBargeDiag = Date.distantPast
+    @State private var interruptedSpoken = ""
+    @State private var didBargeInterrupt = false
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -687,6 +689,21 @@ struct ConversationView: View {
             startAutoListening(delay: 0.3)
             return
         }
+        // 双保险：打断后发送前，若文字大部分来自刚才的朗读内容，判定为残留回声，丢弃不发
+        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 3 {
+            let spokenChars = Set(interruptedSpoken)
+            let hits = text.filter { spokenChars.contains($0) }.count
+            if Double(hits) / Double(text.count) >= 0.7 {
+                DiagReport.send("barge-discard text=<\(text.prefix(30))>")
+                didBargeInterrupt = false
+                interruptedSpoken = ""
+                liveText = ""
+                startAutoListening(delay: 0.3)
+                return
+            }
+        }
+        didBargeInterrupt = false
+        interruptedSpoken = ""
         DiagReport.send("auto-send text=<\(text.prefix(30))>")
         let attachments = pendingAttachments
         chat.send(text: text, attachments: attachments, in: conversationID)
@@ -775,6 +792,8 @@ struct ConversationView: View {
             turnState = .listening
             bargeUserText = rawDelta
             liveText = bargeUserText
+            interruptedSpoken = spoken
+            didBargeInterrupt = true
             bargeInSpokenText = ""
             lastTranscriptChange = Date()
             speechPlayer.stop()
@@ -813,6 +832,11 @@ struct ConversationView: View {
             // 两个字无法做重合度分析，按回声处理
             return true
         }
+        // 字级重合：识别走样的朗读回声大多数字仍与原文相同
+        //（实测：原文"…阿里巴巴集团…"被识别成"我是岿人阿里巴巴集"，8/9 字命中）
+        var charHits = 0
+        for ch in delta where spoken.contains(ch) { charHits += 1 }
+        if Double(charHits) / Double(delta.count) >= 0.75 { return true }
         var hits = 0
         var total = 0
         var start = delta.startIndex
@@ -822,7 +846,9 @@ struct ConversationView: View {
             start = delta.index(after: start)
         }
         guard total > 0 else { return false }
-        return Double(hits) / Double(total) >= 0.5
+        // 阈值 0.5 → 0.3：真机实测走样回声的三元组重合度约 0.43，0.5 拦不住；
+        // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤
+        return Double(hits) / Double(total) >= 0.3
     }
 
     private func handleStreamStateChanged(_ newValue: String?) {
@@ -837,6 +863,8 @@ struct ConversationView: View {
                 turnState = .speaking
                 bargeInSpokenText = cleaned
                 bargeUserText = ""
+                interruptedSpoken = ""
+                didBargeInterrupt = false
                 lastBargeNorm = ""
                 lastBargeRaw = ""
                 if autoModeEnabled {
