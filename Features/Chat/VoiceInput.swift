@@ -24,6 +24,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 识别任务代号：每次 start/stop 递增；旧任务的迟到回调（取消/结束后才到达）
     /// 一律丢弃，避免污染新会话（连环误重启会让麦克风形同虚设）
     private var taskGeneration = 0
+    /// 当前会话回声消除（VPIO）是否生效；诊断上报用
+    private(set) var echoCancellationActive = false
+    /// 识别请求的线程安全容器：tap（音频线程）经容器追写，
+    /// 轻量重启可换入新请求而无需重建 tap
+    private let requestBox = RecognitionRequestBox()
+    /// VPIO 的 I/O 重配置可能让引擎自行停止，需要监听并拉起
+    private var engineRestartObserver: NSObjectProtocol?
 
     /// 申请麦克风与语音识别权限
     func requestPermission() async -> Bool {
@@ -63,7 +70,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 自动对话模式据此重启监听，实现免按键持续对话
     func start(onTranscript: @escaping (String) -> Void,
                onSilence: (() -> Void)? = nil,
-               onTaskFinished: ((String) -> Void)? = nil) {
+               onTaskFinished: ((String) -> Void)? = nil,
+               echoCancellation: Bool = false) {
         errorMessage = nil
         stopRecognition()
         stoppedIntentionally = false
@@ -75,6 +83,28 @@ final class VoiceInputManager: NSObject, ObservableObject {
         let recordSession = AVAudioSession.sharedInstance()
         try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
         try? recordSession.setActive(true)
+
+        // 回声消除（VPIO，ChatGPT 语音同款技术）：朗读时麦克风拾到的主信号是扬声器
+        // 回声，人声被埋在回声里——文字层过滤无法挽救。语音处理把播放参考信号从
+        // 麦克风信号中减掉，识别器只听到人声。必须在引擎启动前开启；失败则退回
+        // 原文字过滤方案。注意：回声消除只认同引擎渲染的播放，朗读必须经
+        // playbackEngine() 在本引擎上播放才有参考信号
+        let inputNode = audioEngine.inputNode
+        if echoCancellation || inputNode.isVoiceProcessingEnabled {
+            do {
+                if !inputNode.isVoiceProcessingEnabled {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                }
+                // 预创建输出链路：随后朗读节点会加入本引擎渲染
+                _ = audioEngine.mainMixerNode
+            } catch {
+                // VPIO 不可用：继续用原方案
+            }
+        }
+        echoCancellationActive = inputNode.isVoiceProcessingEnabled
+        if echoCancellationActive {
+            installEngineRestartObserver()
+        }
 
         let locale = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer(locale: Locale.current)
         guard let recognizer = locale, recognizer.isAvailable else {
@@ -88,8 +118,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         recognitionRequest = request
+        requestBox.setRequest(request)
 
-        let inputNode = audioEngine.inputNode
         // 录音路由可能尚未就绪（例如刚结束朗读、会话正在切换），此时
         // outputFormat 会返回全 0 的格式，installTap 遇到非法格式会直接抛
         // OC 异常闪退。先校验，非法时重新激活会话再试一次。
@@ -110,7 +140,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
         let probe = micProbe
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
-            request.append(buffer)
+            requestBox.append(buffer)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
@@ -140,7 +170,14 @@ final class VoiceInputManager: NSObject, ObservableObject {
             return
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, _ in
+        recognitionTask = makeRecognitionTask(taskGen: taskGen)
+        isRecording = true
+    }
+
+    /// 创建识别任务；旧一代任务的回调一律丢弃（见 taskGeneration）
+    private func makeRecognitionTask(taskGen: Int) -> SFSpeechRecognitionTask? {
+        guard let recognizer = speechRecognizer, let request = recognitionRequest else { return nil }
+        return recognizer.recognitionTask(with: request) { [weak self] result, _ in
             guard let self else { return }
             guard taskGen == self.taskGeneration else { return }
             guard let result else {
@@ -168,7 +205,64 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 }
             }
         }
-        isRecording = true
+    }
+
+    /// 轻量重启：只重建识别请求与任务，不动引擎/tap/音频会话。
+    /// 用于朗读中途识别器失聪——此时朗读音频可能正在本引擎上渲染，
+    /// 停引擎会把朗读一起打断
+    func restartRecognitionTask() {
+        guard isRecording, speechRecognizer != nil else { return }
+        taskGeneration += 1
+        let taskGen = taskGeneration
+        if let old = requestBox.swapOut() {
+            old.endAudio()
+        }
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        recognitionRequest = request
+        requestBox.setRequest(request)
+        recognitionTask = makeRecognitionTask(taskGen: taskGen)
+    }
+
+    /// 回声消除生效时，朗读必须经本引擎渲染：VPIO 只把同引擎的播放当作
+    /// 回声消除的参考信号，独立引擎的播放拿不到参考。未生效时返回 nil，
+    /// 调用方自建引擎
+    func playbackEngine() -> AVAudioEngine? {
+        guard echoCancellationActive else { return nil }
+        _ = audioEngine.mainMixerNode
+        return audioEngine
+    }
+
+    /// VPIO 开启后系统会在引擎启动后不久重配置 I/O 单元，可能让引擎自行
+    /// 停止；tap 仍在（非主动停止）时把它拉起来
+    private func installEngineRestartObserver() {
+        removeEngineRestartObserver()
+        engineRestartObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.tapInstalled, !self.audioEngine.isRunning else { return }
+                self.audioEngine.prepare()
+                do {
+                    try self.audioEngine.start()
+                } catch {
+                    self.errorMessage = "录音引擎重启失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func removeEngineRestartObserver() {
+        if let engineRestartObserver {
+            NotificationCenter.default.removeObserver(engineRestartObserver)
+            engineRestartObserver = nil
+        }
     }
 
     /// 停止录音
@@ -209,10 +303,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private func stopRecognition() {
         taskGeneration += 1
         stoppedIntentionally = true
+        requestBox.setRequest(nil)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest = nil
+        removeEngineRestartObserver()
+        echoCancellationActive = false
         if audioEngine.isRunning {
             audioEngine.stop()
         }
@@ -221,6 +318,34 @@ final class VoiceInputManager: NSObject, ObservableObject {
             tapInstalled = false
         }
         speechRecognizer = nil
+    }
+}
+
+/// 识别请求的线程安全容器：tap 回调（音频线程）读取当前请求并追写；
+/// 轻量重启时经 swapOut/setRequest 换入新请求，tap 自动跟随，无需重建 tap/引擎
+final class RecognitionRequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: SFSpeechAudioBufferRecognitionRequest?
+
+    func setRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        stored = request
+        lock.unlock()
+    }
+
+    @discardableResult
+    func swapOut() -> SFSpeechAudioBufferRecognitionRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        let old = stored
+        stored = nil
+        return old
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        stored?.append(buffer)
+        lock.unlock()
     }
 }
 

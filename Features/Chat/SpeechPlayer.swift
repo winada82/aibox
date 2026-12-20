@@ -41,6 +41,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private var fallbackCheckTask: Task<Void, Never>?
     /// 混音器输出振幅探针：判定引擎是否真正出声（渲染≠有声）
     private var signalProbe: SignalProbe?
+    /// 语音输入端提供的朗读引擎（回声消除生效时）：VPIO 只认同引擎的播放
+    /// 作为回声消除参考信号，朗读必须经它渲染
+    private var sharedEngine: AVAudioEngine?
+    private var usingSharedEngine = false
 
     private override init() {
         super.init()
@@ -49,12 +53,14 @@ final class SpeechPlayer: NSObject, ObservableObject {
 
     /// 朗读某条消息；再点同一条则停止。
     /// keepAudioSession=true：不切换音频会话（打断监听期间在拾音会话下直接播放，保持扬声器输出）
-    func toggleSpeak(_ text: String, messageID: String, keepAudioSession: Bool = false) {
+    func toggleSpeak(_ text: String, messageID: String, keepAudioSession: Bool = false,
+                     sharedEngine: AVAudioEngine? = nil) {
         if speakingMessageID == messageID {
             stop()
             return
         }
         stop()
+        self.sharedEngine = sharedEngine
         let cleaned = Self.cleanForSpeech(text)
         guard !cleaned.isEmpty else { return }
 
@@ -147,13 +153,18 @@ final class SpeechPlayer: NSObject, ObservableObject {
         fallbackCheckTask = nil
         if let node = playerNode { node.stop() }
         if let engine = audioEngine {
-            engine.stop()
+            // 共享引擎属于语音输入会话（麦克风可能仍在使用）：只拆节点，不停引擎
+            if !usingSharedEngine {
+                engine.stop()
+            }
             if let node = playerNode { engine.detach(node) }
             if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
         signalProbe = nil
+        usingSharedEngine = false
+        sharedEngine = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -212,17 +223,35 @@ final class SpeechPlayer: NSObject, ObservableObject {
     }
 
     private func startStreamEngine() -> Bool {
-        let engine = AVAudioEngine()
+        let engine: AVAudioEngine
         let node = AVAudioPlayerNode()
+        if let shared = sharedEngine {
+            // 回声消除会话：朗读经语音输入引擎渲染，VPIO 才能拿到回声消除参考
+            engine = shared
+            usingSharedEngine = true
+        } else {
+            engine = AVAudioEngine()
+            usingSharedEngine = false
+        }
         engine.attach(node)
-        guard let fmt = pendingBuffers.first?.buf.format else { return false }
+        guard let fmt = pendingBuffers.first?.buf.format else {
+            engine.detach(node)
+            usingSharedEngine = false
+            return false
+        }
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
         let probe = SignalProbe()
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
             probe.feed(buffer)
         }
         do {
-            try engine.start()
+            if !engine.isRunning {
+                try engine.start()
+            }
+            // 必须调用 play()，否则节点永远不渲染——此前版本漏了这行，引擎
+            // 始终「无声」，全部退回逐块 AVAudioPlayer，是朗读卡顿、句子
+            // 间断流的根因
+            node.play()
             audioEngine = engine
             playerNode = node
             signalProbe = probe
@@ -230,6 +259,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
         } catch {
             engine.mainMixerNode.removeTap(onBus: 0)
             engine.detach(node)
+            usingSharedEngine = false
             return false
         }
     }
@@ -275,13 +305,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func fallbackToAVAudioPlayer() {
         if let engine = audioEngine, let node = playerNode {
             node.stop()
-            engine.stop()
+            if !usingSharedEngine {
+                engine.stop()
+            }
             engine.detach(node)
             if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
         signalProbe = nil
+        usingSharedEngine = false
         engineBroken = true
         for item in scheduledItems { pendingChunks.append(item.data) }
         scheduledItems.removeAll()
@@ -330,13 +363,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func finishStreamPlayback() {
         if let node = playerNode, let engine = audioEngine {
             node.stop()
-            engine.stop()
+            if !usingSharedEngine {
+                engine.stop()
+            }
             engine.detach(node)
             if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
         }
         playerNode = nil
         audioEngine = nil
         signalProbe = nil
+        usingSharedEngine = false
         scheduledItems.removeAll()
         scheduledUnplayed = 0
         bufferedSeconds = 0

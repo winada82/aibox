@@ -721,8 +721,9 @@ struct ConversationView: View {
 
     // MARK: - 朗读打断（barge-in）：自动模式朗读期间麦克风常开，说话即打断
 
-    /// 朗读开始时启动打断监听：沿用普通拾音会话（扬声器输出，不走通话通道），
-    /// 朗读音频在同一会话下播放；回声用严格的文字过滤——只有朗读内容之外的新文字才当作用户说话。
+    /// 朗读开始时启动打断监听：拾音与朗读走同一音频引擎，并开启系统级回声消除
+    /// （VPIO，ChatGPT 语音同款技术）——扬声器朗读声在到达识别器之前就从麦克风
+    /// 信号中减掉，真人声音不再被回声淹没；文字过滤保留作第二道防线。
     /// 启动失败不再静默：上报服务器 + 自动重试（音频路由切换常需数百毫秒），仍失败则明确提示用户
     private func startBargeInListening(attempt: Int = 1) {
         autoListenGeneration += 1
@@ -745,10 +746,12 @@ struct ConversationView: View {
                 guard turnState == .speaking, generation == autoListenGeneration else { return }
                 lastBargeNorm = ""
                 lastBargeRaw = ""
-                startBargeInListening()
-            })
+                lastBargeTx = Date()
+                voice.restartRecognitionTask()
+            },
+               echoCancellation: true)
         if voice.isRecording {
-            DiagReport.send("barge-mic-ok attempt=\(attempt)")
+            DiagReport.send("barge-mic-ok attempt=\(attempt) aec=\(voice.echoCancellationActive)")
             startAutoWatchdog(generation: generation)
             startBargeStallWatchdog(generation: generation)
         } else {
@@ -767,7 +770,8 @@ struct ConversationView: View {
     }
 
     /// 朗读打断监听「失聪」自愈：识别器长时间不再输出文字（系统/引擎/网络异常）时
-    /// 重建监听会话。有过输出后 12 秒无文字、或从头到尾 20 秒无任何文字才触发，
+    /// 只重启识别任务（不动音频引擎与朗读播放，朗读不会被打断）。
+    /// 有过输出后 12 秒无文字、或从头到尾 20 秒无任何文字才触发，
     /// 每轮监听最多自愈一次，避免朗读安静段落误触发
     private func startBargeStallWatchdog(generation: Int) {
         Task { @MainActor in
@@ -784,7 +788,10 @@ struct ConversationView: View {
                 guard stalled else { continue }
                 restarted = true
                 DiagReport.send("barge-stall-restart lvl=\(voice.micProbe.level) hadTx=\(bargeHadTx) silence=\(Int(sinceTx))s")
-                startBargeInListening()
+                lastBargeNorm = ""
+                lastBargeRaw = ""
+                lastBargeTx = Date()
+                voice.restartRecognitionTask()
                 return
             }
         }
@@ -908,9 +915,11 @@ struct ConversationView: View {
                     DiagReport.send("barge-begin chars=\(cleaned.count)")
                     startBargeInListening()
                 }
-                // 自动模式：朗读保持在拾音会话下播放（扬声器输出），朗读期间可实时语音打断
+                // 自动模式：朗读经拾音引擎播放（扬声器输出），VPIO 由此拿到播放
+                // 参考信号做回声消除，朗读期间可实时语音打断
                 speechPlayer.toggleSpeak(last.content, messageID: last.id,
-                                         keepAudioSession: autoModeEnabled)
+                                         keepAudioSession: autoModeEnabled,
+                                         sharedEngine: voice.playbackEngine())
                 return
             }
         }
