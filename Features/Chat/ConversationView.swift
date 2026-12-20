@@ -754,7 +754,7 @@ struct ConversationView: View {
                 guard turnState == .speaking else { return }
                 if Date().timeIntervalSince(bargeLastLevelDiag) >= 2.0 {
                     bargeLastLevelDiag = Date()
-                    DiagReport.send(String(format: "barge-lvl %.4f", level))
+                    DiagReport.send("barge-lvl \(level)")
                 }
             })
         if voice.isRecording {
