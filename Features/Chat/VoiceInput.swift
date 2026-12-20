@@ -28,6 +28,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private var taskGeneration = 0
     /// 当前会话回声消除（VPIO）是否生效；诊断上报用
     private(set) var echoCancellationActive = false
+    /// VPIO 重配置把引擎拉起来后的通知：引擎重启会停掉挂载的播放节点，
+    /// 朗读方需要重新 play()（openclaw 实证）
+    var onEngineRestarted: (() -> Void)?
     /// 识别请求的线程安全容器：tap（音频线程）经容器追写，
     /// 轻量重启可换入新请求而无需重建 tap
     private let requestBox = RecognitionRequestBox()
@@ -83,15 +86,35 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         // 录音通道：麦克风 + 外放（不走听筒）
         let recordSession = AVAudioSession.sharedInstance()
-        try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
-        try? recordSession.setActive(true)
+        let inputNode = audioEngine.inputNode
+        if echoCancellation {
+            // 全双工朗读打断会话（openclaw 全双工同款方案）：.voiceChat 模式让
+            // iOS 语音处理（VPIO/AEC）在通信上下文里工作。.default 模式下处理
+            // 单元对不齐参考信号，会把整个输入通路压到近静音（build 21/22 实测
+            // 电平掉到 2e-6，识别器只收到乱码）。overrideOutputAudioPort(.speaker)
+            // 强制扬声器输出，避免 build 12「通话通道」的听筒/静音问题
+            try? recordSession.setCategory(.playAndRecord, mode: .voiceChat,
+                                           options: [.defaultToSpeaker, .allowBluetooth])
+            try? recordSession.setPreferredSampleRate(48000)
+            try? recordSession.setPreferredIOBufferDuration(0.02)
+            try? recordSession.setActive(true)
+            try? recordSession.overrideOutputAudioPort(.speaker)
+            let outs = recordSession.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "+")
+            DiagReport.send("vp-session mode=\(recordSession.mode.rawValue) out=\(outs) sr=\(Int(recordSession.sampleRate))")
+        } else {
+            try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+            try? recordSession.setActive(true)
+            if inputNode.isVoiceProcessingEnabled {
+                // 上一次朗读会话的残留：关掉语音处理，普通拾音回到干净状态
+                try? inputNode.setVoiceProcessingEnabled(false)
+            }
+        }
 
         // 回声消除（VPIO，ChatGPT 语音同款技术）：朗读时麦克风拾到的主信号是扬声器
         // 回声，人声被埋在回声里——文字层过滤无法挽救。语音处理把播放参考信号从
         // 麦克风信号中减掉，识别器只听到人声。必须在引擎启动前开启；失败则退回
         // 原文字过滤方案。注意：回声消除只认同引擎渲染的播放，朗读必须经
         // playbackEngine() 在本引擎上播放才有参考信号
-        let inputNode = audioEngine.inputNode
         if echoCancellation || inputNode.isVoiceProcessingEnabled {
             do {
                 if !inputNode.isVoiceProcessingEnabled {
@@ -282,6 +305,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 self.audioEngine.prepare()
                 do {
                     try self.audioEngine.start()
+                    self.onEngineRestarted?()
                 } catch {
                     self.errorMessage = "录音引擎重启失败：\(error.localizedDescription)"
                 }

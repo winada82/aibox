@@ -392,6 +392,7 @@ struct ConversationView: View {
         .frame(maxWidth: .infinity)
         .background(.thinMaterial)
         .onAppear {
+            voice.onEngineRestarted = { SpeechPlayer.shared.resumeEnginePlayback() }
             withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
                 pulseScale = 1.12
             }
@@ -782,6 +783,7 @@ struct ConversationView: View {
                 guard generation == autoListenGeneration else { return }
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 guard !restarted else { return }
+                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
                 let sinceTx = Date().timeIntervalSince(lastBargeTx)
                 let sinceStart = Date().timeIntervalSince(bargeStartedAt)
                 let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)

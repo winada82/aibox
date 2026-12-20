@@ -137,6 +137,13 @@ final class SpeechPlayer: NSObject, ObservableObject {
         }
     }
 
+    /// 引擎重启会停掉挂载的节点（openclaw 实证）：VPIO 重配置把引擎拉起来
+    /// 之后需要重新 play()，否则朗读无声
+    func resumeEnginePlayback() {
+        guard usingSharedEngine, let node = playerNode, let engine = audioEngine, engine.isRunning else { return }
+        node.play()
+    }
+
     func stop() {
         playbackGeneration += 1
         ttsTask?.cancel()
