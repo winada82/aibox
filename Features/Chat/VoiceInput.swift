@@ -15,6 +15,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var onTranscript: ((String) -> Void)?
+    private var onTaskFinished: ((String) -> Void)?
+    private var stoppedIntentionally = false
     private var finalText = ""
     private var finalContinuation: CheckedContinuation<Void, Never>?
 
@@ -51,10 +53,16 @@ final class VoiceInputManager: NSObject, ObservableObject {
     }
 
     /// 开始录音转写；onTranscript 收到累计识别文本；
-    /// 说完话停顿一段时间后触发 onSilence（语音对话模式用于自动发送）
-    func start(onTranscript: @escaping (String) -> Void, onSilence: (() -> Void)? = nil) {
+    /// 说完话停顿一段时间后触发 onSilence（语音对话模式用于自动发送）；
+    /// 识别任务自然结束（超时/出错/识别器判定语句完结）时触发 onTaskFinished，
+    /// 自动对话模式据此重启监听，实现免按键持续对话
+    func start(onTranscript: @escaping (String) -> Void,
+               onSilence: (() -> Void)? = nil,
+               onTaskFinished: ((String) -> Void)? = nil) {
         errorMessage = nil
         stopRecognition()
+        stoppedIntentionally = false
+        self.onTaskFinished = onTaskFinished
 
         // 录音通道：麦克风 + 外放（不走听筒）
         let recordSession = AVAudioSession.sharedInstance()
@@ -124,7 +132,16 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, _ in
-            guard let self, let result else { return }
+            guard let self else { return }
+            guard let result else {
+                // 任务意外结束（超时/出错）：非主动停止时通知外部（自动对话用于重启监听）
+                Task { @MainActor in
+                    if !self.stoppedIntentionally {
+                        self.onTaskFinished?("")
+                    }
+                }
+                return
+            }
             let text = result.bestTranscription.formattedString
             let isFinal = result.isFinal
             Task { @MainActor in
@@ -134,6 +151,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
                     if let continuation = self.finalContinuation {
                         self.finalContinuation = nil
                         continuation.resume()
+                    }
+                    if !self.stoppedIntentionally {
+                        self.onTaskFinished?(text)
                     }
                 }
             }
@@ -156,6 +176,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 停止录音并短暂等待最终识别结果（按住说话松开发送用）
     func stopAndWaitFinal(timeout: TimeInterval = 1.2) async -> String {
         finalText = ""
+        stoppedIntentionally = true
         recognitionRequest?.endAudio()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             finalContinuation = continuation
@@ -176,6 +197,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     }
 
     private func stopRecognition() {
+        stoppedIntentionally = true
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil

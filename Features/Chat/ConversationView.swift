@@ -26,6 +26,7 @@ struct ConversationView: View {
 
     private enum VoiceTurnState { case idle, listening, thinking, speaking, ready }
     @State private var voiceMode = false
+    @AppStorage("voiceAutoMode") private var autoModeEnabled = false
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -276,13 +277,19 @@ struct ConversationView: View {
                     .font(.system(size: 30))
                     .foregroundStyle(turnState == .speaking ? Color.orange : Color.accentColor)
             }
+            .onTapGesture {
+                // 自动对话模式下朗读中点按圆圈：跳过朗读，立即继续听
+                if autoModeEnabled, speechPlayer.speakingMessageID != nil {
+                    speechPlayer.stop()
+                }
+            }
 
             Text(statusText)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
             if turnState == .listening {
-                Text(liveText.isEmpty ? "请说话，说完自动发送" : liveText)
+                Text(liveText.isEmpty ? (autoModeEnabled ? "请说话…" : "请说话，说完自动发送") : liveText)
                     .font(.callout)
                     .foregroundStyle(liveText.isEmpty ? Color.secondary : Color.primary)
                     .multilineTextAlignment(.center)
@@ -290,8 +297,27 @@ struct ConversationView: View {
                     .padding(.horizontal, 24)
             }
 
+            Toggle(isOn: $autoModeEnabled) {
+                Label("自动对话（免按键）", systemImage: "waveform.circle")
+                    .font(.footnote)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.horizontal, 28)
+            .onChange(of: autoModeEnabled) { _, on in
+                if on {
+                    startAutoListening()
+                } else {
+                    if voice.isRecording { voice.stop() }
+                    if turnState == .listening {
+                        liveText = ""
+                        turnState = .ready
+                    }
+                }
+            }
+
             HStack(spacing: 32) {
-                if turnState == .listening {
+                if turnState == .listening && !autoModeEnabled {
                     Button {
                         finishVoiceTurn()
                     } label: {
@@ -302,7 +328,7 @@ struct ConversationView: View {
                     .buttonStyle(.plain)
                     .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
                 }
-                if turnState == .ready {
+                if turnState == .ready && !autoModeEnabled {
                     holdToTalkButton
                 }
                 if turnState == .speaking {
@@ -315,9 +341,12 @@ struct ConversationView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    holdToTalkButton
+                    if !autoModeEnabled {
+                        holdToTalkButton
+                    }
                 }
-                if turnState == .ready || turnState == .speaking {
+                if turnState == .ready || turnState == .speaking
+                    || (autoModeEnabled && turnState == .listening) {
                     PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 22))
@@ -358,10 +387,13 @@ struct ConversationView: View {
 
     private var statusText: String {
         switch turnState {
-        case .listening: return "在听… 说完会自动发送"
+        case .listening:
+            return autoModeEnabled ? "自动对话中… 直接说话，停顿后自动发送" : "在听… 说完会自动发送"
         case .thinking: return "思考中…"
-        case .speaking: return "朗读中… 按住“按住说话”可打断"
-        case .ready: return "按住“按住说话”开始对话，松开自动发送"
+        case .speaking:
+            return autoModeEnabled ? "朗读中… 点按圆圈跳过，读完自动继续听" : "朗读中… 按住“按住说话”可打断"
+        case .ready:
+            return autoModeEnabled ? "自动对话已暂停，打开开关继续" : "按住“按住说话”开始对话，松开自动发送"
         case .idle: return ""
         }
     }
@@ -524,8 +556,12 @@ struct ConversationView: View {
 
     private func startVoiceMode() {
         voiceMode = true
-        turnState = .ready
         liveText = ""
+        if autoModeEnabled {
+            startAutoListening()
+        } else {
+            turnState = .ready
+        }
     }
 
     private func finishVoiceTurn() {
@@ -550,8 +586,77 @@ struct ConversationView: View {
 
     private func restartListening() {
         guard voiceMode else { return }
-        turnState = .ready
+        if autoModeEnabled {
+            startAutoListening()
+        } else {
+            turnState = .ready
+            liveText = ""
+        }
+    }
+
+    // MARK: - 自动对话模式（免按键：听 → 停顿自动发 → 答 → 朗读 → 自动再听）
+
+    /// 开始一轮自动监听；延迟等待音频会话从朗读切回录音
+    private func startAutoListening(delay: TimeInterval = 0.5) {
+        guard voiceMode, autoModeEnabled else { return }
         liveText = ""
+        turnState = .listening
+        Task {
+            let ok = await voice.requestPermission()
+            guard ok else {
+                await MainActor.run {
+                    chat.errorMessage = voice.errorMessage ?? "无法使用语音识别。"
+                    if voiceMode && autoModeEnabled { turnState = .ready }
+                }
+                return
+            }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            await MainActor.run {
+                guard voiceMode, autoModeEnabled, turnState == .listening else { return }
+                voice.start(
+                    onTranscript: { text in
+                        liveText = text
+                    },
+                    onSilence: {
+                        Task {
+                            let final = await voice.stopAndWaitFinal()
+                            handleAutoUtterance(final.isEmpty ? liveText : final)
+                        }
+                    },
+                    onTaskFinished: { text in
+                        handleAutoUtterance(text)
+                    }
+                )
+                if !voice.isRecording {
+                    chat.errorMessage = voice.errorMessage ?? "麦克风启动失败，请重试。"
+                    turnState = .ready
+                }
+            }
+        }
+    }
+
+    /// 一句话结束（静音检测/识别任务结束）：有内容则发送，没有则继续听
+    private func handleAutoUtterance(_ raw: String) {
+        guard voiceMode, autoModeEnabled, turnState == .listening else { return }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        voice.stop()
+        guard !text.isEmpty else {
+            // 没听到内容，继续监听下一句
+            startAutoListening(delay: 0.3)
+            return
+        }
+        let attachments = pendingAttachments
+        chat.send(text: text, attachments: attachments, in: conversationID)
+        draft = ""
+        pendingAttachments = []
+        liveText = ""
+        if chat.isStreaming {
+            turnState = .thinking
+        } else {
+            startAutoListening()
+        }
     }
 
     private func handleStreamStateChanged(_ newValue: String?) {
