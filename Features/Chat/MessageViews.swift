@@ -251,7 +251,7 @@ struct CodeBlockView: View {
     }
 }
 
-// MARK: - 消息气泡
+// MARK: - 消息气泡（ChatGPT 风格：用户右对齐灰色气泡，助手无气泡纯文本）
 
 struct MessageBubble: View {
     let message: ChatMessage
@@ -262,42 +262,67 @@ struct MessageBubble: View {
 
     private var isUser: Bool { message.role == .user }
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            if isUser { Spacer(minLength: 48) }
+    private var isLastAssistant: Bool {
+        message.role == .assistant
+            && chat.conversation(with: conversationID)?.messages.last?.id == message.id
+    }
 
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                if message.role == .assistant && message.content.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                        Text("正在生成…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
-                        if !message.attachments.isEmpty {
-                            ImageGrid(attachments: message.attachments)
-                        }
-                        Group {
-                            if message.role == .assistant {
-                                MarkdownText(text: message.content)
-                            } else {
-                                Text(message.content)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background {
-                        if isUser {
-                            RoundedRectangle(cornerRadius: 18)
-                                .fill(Color.accentColor.opacity(0.14))
-                        }
-                    }
+    var body: some View {
+        if isUser {
+            userRow
+        } else {
+            assistantRow
+        }
+    }
+
+    // MARK: 用户消息
+
+    private var userRow: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 56)
+            VStack(alignment: .leading, spacing: 8) {
+                if !message.attachments.isEmpty {
+                    ImageGrid(attachments: message.attachments)
                 }
+                if !message.content.isEmpty {
+                    Text(message.content)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 20,
+                    bottomLeadingRadius: 20,
+                    bottomTrailingRadius: 8,
+                    topTrailingRadius: 20,
+                    style: .continuous
+                )
+                .fill(ChatTheme.userBubble)
+            }
+            .contentShape(Rectangle())
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .contextMenu { messageMenu }
+    }
+
+    // MARK: 助手消息
+
+    private var assistantRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if message.content.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                    Text("正在生成…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                MarkdownText(text: message.content)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if message.isError {
                     Label("生成出错", systemImage: "exclamationmark.triangle.fill")
@@ -305,39 +330,70 @@ struct MessageBubble: View {
                         .foregroundStyle(.red)
                 }
 
-                if message.role == .assistant && !message.content.isEmpty && !message.isError
-                    && chat.streamingConversationID != conversationID {
-                    HStack(spacing: 20) {
-                        Button {
-                            UIPasteboard.general.string = message.content
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                        }
-                        Button {
-                            speechPlayer.toggleSpeak(message.content, messageID: message.id)
-                        } label: {
-                            Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
-                        }
-                        Button {
-                            chat.regenerate(conversationID: conversationID)
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .buttonStyle(.plain)
+                if !message.content.isEmpty && !message.isError
+                    && chat.streamingConversationID != conversationID
+                    && isLastAssistant {
+                    actionRow
                 }
             }
-
-            if !isUser { Spacer(minLength: 16) }
         }
-        .contextMenu {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu { messageMenu }
+    }
+
+    /// 最后一条助手消息下方的操作按钮（ChatGPT 风格）
+    private var actionRow: some View {
+        HStack(spacing: 22) {
+            Button {
+                UIPasteboard.general.string = message.content
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            Button {
+                speechPlayer.toggleSpeak(message.content, messageID: message.id)
+            } label: {
+                Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
+            }
+            Button {
+                chat.regenerate(conversationID: conversationID)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+        }
+        .font(.system(size: 15))
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private var messageMenu: some View {
+        if !message.content.isEmpty {
             Button {
                 UIPasteboard.general.string = message.content
             } label: {
                 Label("复制", systemImage: "doc.on.doc")
             }
+        }
+        if message.role == .assistant && !message.content.isEmpty {
+            Button {
+                speechPlayer.toggleSpeak(message.content, messageID: message.id)
+            } label: {
+                Label(speechPlayer.speakingMessageID == message.id ? "停止朗读" : "朗读",
+                      systemImage: speechPlayer.speakingMessageID == message.id ? "stop.fill" : "speaker.wave.2")
+            }
+            if isLastAssistant && chat.streamingConversationID != conversationID {
+                Button {
+                    chat.regenerate(conversationID: conversationID)
+                } label: {
+                    Label("重新生成", systemImage: "arrow.clockwise")
+                }
+            }
+        }
+        Button(role: .destructive) {
+            chat.deleteMessage(message.id, in: conversationID)
+        } label: {
+            Label("删除", systemImage: "trash")
         }
     }
 }

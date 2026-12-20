@@ -48,9 +48,7 @@ struct ConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
             content
-            Divider()
             if isHolding {
                 holdRecordingPanel
                 Divider()
@@ -64,15 +62,40 @@ struct ConversationView: View {
                 inputBar
             }
         }
-        .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .principal) {
                 Button {
                     showModelPicker = true
                 } label: {
-                    Label("模型", systemImage: "cpu")
+                    VStack(spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(conversation?.title ?? "对话")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            if let conversation, !conversation.systemPrompt.isEmpty {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.purple)
+                            }
+                        }
+                        if let provider {
+                            HStack(spacing: 3) {
+                                Text("\(provider.name) · \(currentModel)")
+                                    .lineLimit(1)
+                                if settings.apiKey(for: provider).isEmpty {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                }
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 7, weight: .semibold))
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+                .buttonStyle(.plain)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -159,40 +182,6 @@ struct ConversationView: View {
         }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 8) {
-            if let provider {
-                Button {
-                    showModelPicker = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(Color.accentColor)
-                        Text("\(provider.name) · \(currentModel)")
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                if settings.apiKey(for: provider).isEmpty {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                }
-            }
-            if let conversation, !conversation.systemPrompt.isEmpty {
-                Image(systemName: "person.crop.circle.fill")
-                    .foregroundStyle(.purple)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(.thinMaterial)
-    }
-
     @ViewBuilder
     private var content: some View {
         if let conversation {
@@ -202,7 +191,7 @@ struct ConversationView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 14) {
+                        LazyVStack(spacing: 20) {
                             ForEach(conversation.messages) { message in
                                 MessageBubble(message: message, conversationID: conversationID)
                                     .id(message.id)
@@ -211,7 +200,9 @@ struct ConversationView: View {
                                 .frame(height: 1)
                                 .id("bottom")
                         }
-                        .padding(16)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 8)
                     }
                     .onChange(of: conversation.messages.count) { _, _ in
                         scrollToBottom(proxy)
@@ -235,19 +226,18 @@ struct ConversationView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(.system(size: 42))
+        VStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 28))
                 .foregroundStyle(Color.accentColor)
-            Text("开始新的对话")
-                .font(.title3)
-                .fontWeight(.semibold)
+            Text("有什么我可以帮忙的？")
+                .font(.title2.weight(.semibold))
             if let provider {
                 Text("\(provider.name) · \(currentModel)")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Text("输入问题，或按住麦克风说话、拍照、上传文件。支持 Markdown 与代码块。")
+            Text("输入问题，或按住麦克风说话。支持拍照、文件与 Markdown。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -397,8 +387,9 @@ struct ConversationView: View {
             .gesture(holdToTalkGesture)
     }
 
+    /// ChatGPT 风格胶囊输入栏：左侧「+」，中间输入框，右侧 麦克风/发送/停止
     private var inputBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
+        HStack(alignment: .bottom, spacing: 8) {
             Menu {
                 Button {
                     showPhotoPicker = true
@@ -420,55 +411,62 @@ struct ConversationView: View {
                     Label("文件", systemImage: "doc.text")
                 }
             } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 30))
+                Image(systemName: "plus")
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
             }
             .disabled(chat.isStreaming)
 
             TextField("发消息…", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
                 .focused($inputFocused)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(Color.primary.opacity(0.07))
-                .clipShape(RoundedRectangle(cornerRadius: 20))
+                .padding(.bottom, 5)
 
-            if chat.streamingConversationID == conversationID {
-                Button {
-                    chat.stopStreaming()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color(.systemBackground))
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(Color.primary))
+            Group {
+                if chat.streamingConversationID == conversationID {
+                    Button {
+                        chat.stopStreaming()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(.systemBackground))
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.primary))
+                    }
+                    .buttonStyle(.plain)
+                } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
+                    Button {
+                        send()
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(.systemBackground))
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Color.primary))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(systemName: isHolding ? "waveform" : "mic.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(isHolding ? Color.accentColor : Color.secondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                        .gesture(holdToTalkGesture)
                 }
-                .buttonStyle(.plain)
-            } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
-                Button {
-                    send()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(.systemBackground))
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(Color.primary))
-                }
-                .buttonStyle(.plain)
-            } else {
-                Image(systemName: isHolding ? "waveform" : "mic.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(Color(.systemBackground))
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(Color.primary))
-                    .contentShape(Circle())
-                    .gesture(holdToTalkGesture)
             }
         }
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .background(Capsule().fill(ChatTheme.composerFill))
+        .overlay(Capsule().strokeBorder(ChatTheme.composerBorder, lineWidth: 1))
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.thinMaterial)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .background(ChatTheme.pageBackground)
     }
 
     private func handlePickerChange(_ items: [PhotosPickerItem]) {

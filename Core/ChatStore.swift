@@ -123,6 +123,13 @@ final class ChatStore: ObservableObject {
         scheduleSave()
     }
 
+    func deleteMessage(_ messageID: String, in conversationID: String) {
+        guard let cIdx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        conversations[cIdx].messages.removeAll { $0.id == messageID }
+        conversations[cIdx].updatedAt = Date()
+        scheduleSave()
+    }
+
     func conversation(with id: String) -> Conversation? {
         conversations.first { $0.id == id }
     }
