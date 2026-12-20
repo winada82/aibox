@@ -739,15 +739,6 @@ struct ConversationView: View {
                 handleBargeInTranscript(text, generation: generation)
             },
             onSilence: nil,
-            onLevel: { level in
-                // 电平遥测：朗读期间每 2 秒上报一次麦克风电平，
-                // 服务器端可判断「识别器失聪时麦克风到底有没有在收声」
-                guard turnState == .speaking else { return }
-                if Date().timeIntervalSince(bargeLastLevelDiag) >= 2.0 {
-                    bargeLastLevelDiag = Date()
-                    DiagReport.send(String(format: "barge-lvl %.4f", level))
-                }
-            },
             onTaskFinished: { _ in
                 // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
                 // 已打断（turnState 已变）或朗读已结束则不再重启
@@ -756,6 +747,15 @@ struct ConversationView: View {
                 lastBargeNorm = ""
                 lastBargeRaw = ""
                 startBargeInListening()
+            },
+            onLevel: { level in
+                // 电平遥测：朗读期间每 2 秒上报一次麦克风电平，
+                // 服务器端可判断「识别器失聪时麦克风到底有没有在收声」
+                guard turnState == .speaking else { return }
+                if Date().timeIntervalSince(bargeLastLevelDiag) >= 2.0 {
+                    bargeLastLevelDiag = Date()
+                    DiagReport.send(String(format: "barge-lvl %.4f", level))
+                }
             })
         if voice.isRecording {
             DiagReport.send("barge-mic-ok attempt=\(attempt)")
