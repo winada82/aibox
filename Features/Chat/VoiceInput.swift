@@ -8,6 +8,8 @@ import AVFoundation
 final class VoiceInputManager: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var errorMessage: String?
+    /// 最近拾音电平（tap 线程写入）；供诊断日志捎带，判断麦克风是否真的在收声
+    let micProbe = MicLevelProbe()
 
     private let audioEngine = AVAudioEngine()
     private var tapInstalled = false
@@ -106,7 +108,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
             inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        var lastLevelReport = Date().timeIntervalSince1970
+        let probe = micProbe
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             request.append(buffer)
             guard let channelData = buffer.floatChannelData?[0] else { return }
@@ -117,21 +119,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 sum += abs(channelData[index])
             }
             let averageAmplitude = sum / Float(frameLength)
+            probe.level = averageAmplitude
             if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
                 DispatchQueue.main.async {
                     onSilence()
-                }
-            }
-            // 电平遥测（内置于 tap，所有拾音会话生效）：有声（高于噪声底）时
-            // 每 2 秒上报一次——远程诊断「识别器失聪时麦克风到底有没有在收声」
-            if averageAmplitude > 0.003 {
-                let now = Date().timeIntervalSince1970
-                if now - lastLevelReport >= 2.0 {
-                    lastLevelReport = now
-                    let level = averageAmplitude
-                    DispatchQueue.main.async {
-                        DiagReport.send("mic-lvl \(level)")
-                    }
                 }
             }
         }
@@ -231,6 +222,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
         speechRecognizer = nil
     }
+}
+
+/// 麦克风电平探针：tap 线程写入最新平均振幅，外部随时读取。
+/// 电平不单独上报（闭包链路不可靠），而是捎带进 barge-echo / barge-stall-restart 等
+/// 已验证能编译进二进制的诊断日志里
+final class MicLevelProbe: @unchecked Sendable {
+    var level: Float = 0
 }
 
 /// 检测「说完话后的持续静音」：先说过话、再安静超过阈值时触发一次

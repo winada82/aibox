@@ -783,7 +783,7 @@ struct ConversationView: View {
                 let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)
                 guard stalled else { continue }
                 restarted = true
-                DiagReport.send("barge-stall-restart hadTx=\(bargeHadTx) silence=\(Int(sinceTx))s")
+                DiagReport.send("barge-stall-restart lvl=\(voice.micProbe.level) hadTx=\(bargeHadTx) silence=\(Int(sinceTx))s")
                 startBargeInListening()
                 return
             }
@@ -816,7 +816,7 @@ struct ConversationView: View {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo delta=<\(normDelta.prefix(16))> tx=<\(raw.prefix(24))>")
+                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))> tx=<\(raw.prefix(24))>")
                 }
                 return
             }
