@@ -39,7 +39,6 @@ struct ConversationView: View {
     @State private var lastBargeTx = Date.distantPast
     @State private var bargeHadTx = false
     @State private var bargeStartedAt = Date()
-    @State private var bargeLastLevelDiag = Date.distantPast
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var pulseScale: CGFloat = 1.0
@@ -747,15 +746,6 @@ struct ConversationView: View {
                 lastBargeNorm = ""
                 lastBargeRaw = ""
                 startBargeInListening()
-            },
-            onLevel: { level in
-                // 电平遥测：朗读期间每 2 秒上报一次麦克风电平，
-                // 服务器端可判断「识别器失聪时麦克风到底有没有在收声」
-                guard turnState == .speaking else { return }
-                if Date().timeIntervalSince(bargeLastLevelDiag) >= 2.0 {
-                    bargeLastLevelDiag = Date()
-                    DiagReport.send("barge-lvl \(level)")
-                }
             })
         if voice.isRecording {
             DiagReport.send("barge-mic-ok attempt=\(attempt)")

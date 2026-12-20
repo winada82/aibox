@@ -61,8 +61,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 自动对话模式据此重启监听，实现免按键持续对话
     func start(onTranscript: @escaping (String) -> Void,
                onSilence: (() -> Void)? = nil,
-               onTaskFinished: ((String) -> Void)? = nil,
-               onLevel: ((Float) -> Void)? = nil) {
+               onTaskFinished: ((String) -> Void)? = nil) {
         errorMessage = nil
         stopRecognition()
         stoppedIntentionally = false
@@ -123,15 +122,15 @@ final class VoiceInputManager: NSObject, ObservableObject {
                     onSilence()
                 }
             }
-            if let onLevel {
-                // 电平节流上报（0.5 秒一次，音频线程 → 主线程）：
-                // 远程诊断「麦克风到底有没有在收声」的关键数据
+            // 电平遥测（内置于 tap，所有拾音会话生效）：有声（高于噪声底）时
+            // 每 2 秒上报一次——远程诊断「识别器失聪时麦克风到底有没有在收声」
+            if averageAmplitude > 0.003 {
                 let now = Date().timeIntervalSince1970
-                if now - lastLevelReport >= 0.5 {
+                if now - lastLevelReport >= 2.0 {
                     lastLevelReport = now
                     let level = averageAmplitude
                     DispatchQueue.main.async {
-                        onLevel(level)
+                        DiagReport.send("mic-lvl \(level)")
                     }
                 }
             }
