@@ -18,6 +18,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var onTranscript: ((String) -> Void)?
     private var onTaskFinished: ((String) -> Void)?
+    /// 当前会话的静音回调：VPIO 重配置后 tap 要按新格式重装，重装时需复用
+    private var onSilenceHandler: (() -> Void)?
     private var stoppedIntentionally = false
     private var finalText = ""
     private var finalContinuation: CheckedContinuation<Void, Never>?
@@ -133,31 +135,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
-        let detector = SilenceDetector()
-        if tapInstalled {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        onSilenceHandler = onSilence
+        guard installInputTap() else {
+            errorMessage = "麦克风初始化失败，请稍后再试。"
+            return
         }
-        let probe = micProbe
-        let box = requestBox
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
-            box.append(buffer)
-            guard let channelData = buffer.floatChannelData?[0] else { return }
-            let frameLength = Int(buffer.frameLength)
-            guard frameLength > 0 else { return }
-            var sum: Float = 0
-            for index in 0..<frameLength {
-                sum += abs(channelData[index])
-            }
-            let averageAmplitude = sum / Float(frameLength)
-            probe.level = averageAmplitude
-            if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
-                DispatchQueue.main.async {
-                    onSilence()
-                }
-            }
-        }
-        tapInstalled = true
+        DiagReport.send("mic-tap sr=\(Int(recordingFormat.sampleRate)) ch=\(recordingFormat.channelCount) aec=\(echoCancellationActive)")
 
         audioEngine.prepare()
         do {
@@ -237,8 +220,51 @@ final class VoiceInputManager: NSObject, ObservableObject {
         return audioEngine
     }
 
-    /// VPIO 开启后系统会在引擎启动后不久重配置 I/O 单元，可能让引擎自行
-    /// 停止；tap 仍在（非主动停止）时把它拉起来
+    /// 安装/重装输入 tap：一律按输入节点「当前」输出格式安装。
+    /// VPIO 开启后系统会重配置 I/O 单元，输入节点输出格式随之改变
+    /// （采样率/通道数/布局都可能变）；按旧格式装的 tap 会用过期布局解读
+    /// 新音频——到达识别器的是近静音乱码，人声完全听不到（build 21 实测
+    /// 电平掉到 2e-6）。配置变化后必须用本方法重装
+    @discardableResult
+    private func installInputTap() -> Bool {
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
+            return tapInstalled
+        }
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        let box = requestBox
+        let probe = micProbe
+        let detector = SilenceDetector()
+        let onSilence = onSilenceHandler
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            box.append(buffer)
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { return }
+            var sum: Float = 0
+            for index in 0..<frameLength {
+                sum += abs(channelData[index])
+            }
+            let averageAmplitude = sum / Float(frameLength)
+            probe.level = averageAmplitude
+            if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
+                DispatchQueue.main.async {
+                    onSilence()
+                }
+            }
+        }
+        tapInstalled = true
+        return true
+    }
+
+    /// VPIO 开启后系统会在引擎启动后不久重配置 I/O 单元：输入节点输出格式
+    /// 改变，引擎也可能自行停止。配置变化时：1) 按新格式重装 tap（否则 tap
+    /// 按旧格式解读音频，得到近静音乱码）；2) 引擎停了就拉起来
     private func installEngineRestartObserver() {
         removeEngineRestartObserver()
         engineRestartObserver = NotificationCenter.default.addObserver(
@@ -248,7 +274,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                guard self.tapInstalled, !self.audioEngine.isRunning else { return }
+                guard self.tapInstalled else { return }
+                self.installInputTap()
+                let fmt = self.audioEngine.inputNode.outputFormat(forBus: 0)
+                DiagReport.send("vp-reconfig sr=\(Int(fmt.sampleRate)) ch=\(fmt.channelCount) running=\(self.audioEngine.isRunning)")
+                guard !self.audioEngine.isRunning else { return }
                 self.audioEngine.prepare()
                 do {
                     try self.audioEngine.start()
@@ -304,6 +334,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private func stopRecognition() {
         taskGeneration += 1
         stoppedIntentionally = true
+        onSilenceHandler = nil
         requestBox.setRequest(nil)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
