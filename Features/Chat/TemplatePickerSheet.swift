@@ -44,7 +44,7 @@ struct TemplatePickerSheet: View {
                                     .lineLimit(2)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(BouncyButtonStyle(scale: 0.97))
                     }
 
                     if filtered.isEmpty {

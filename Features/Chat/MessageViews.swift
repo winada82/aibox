@@ -223,7 +223,7 @@ struct CodeBlockView: View {
                     Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BouncyButtonStyle(scale: 0.88))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -312,10 +312,9 @@ struct MessageBubble: View {
     private var assistantRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             if message.content.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .scaleEffect(0.75)
-                    Text("正在生成…")
+                HStack(spacing: 10) {
+                    TypingDotsView(color: Color.accentColor, dotSize: 8)
+                    Text("思考中…")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -338,32 +337,39 @@ struct MessageBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(.easeInOut(duration: 0.2), value: message.content.isEmpty)
         .contextMenu { messageMenu }
     }
 
     /// 最后一条助手消息下方的操作按钮（ChatGPT 风格）
     private var actionRow: some View {
-        HStack(spacing: 22) {
-            Button {
+        HStack(spacing: 16) {
+            actionButton(icon: "doc.on.doc") {
                 UIPasteboard.general.string = message.content
-            } label: {
-                Image(systemName: "doc.on.doc")
             }
-            Button {
+            actionButton(
+                icon: speechPlayer.speakingMessageID == message.id ? "stop.fill" : "speaker.wave.2",
+                tint: speechPlayer.speakingMessageID == message.id ? Color.accentColor : Color.secondary
+            ) {
                 speechPlayer.toggleSpeak(message.content, messageID: message.id)
-            } label: {
-                Image(systemName: speechPlayer.speakingMessageID == message.id ? "stop.circle.fill" : "speaker.wave.2")
             }
-            Button {
+            actionButton(icon: "arrow.clockwise") {
                 chat.regenerate(conversationID: conversationID)
-            } label: {
-                Image(systemName: "arrow.clockwise")
             }
         }
-        .font(.system(size: 15))
-        .foregroundStyle(.secondary)
-        .buttonStyle(.plain)
         .padding(.top, 2)
+    }
+
+    private func actionButton(icon: String, tint: Color = .secondary,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.primary.opacity(0.06)))
+        }
+        .buttonStyle(BouncyButtonStyle(scale: 0.8))
     }
 
     @ViewBuilder

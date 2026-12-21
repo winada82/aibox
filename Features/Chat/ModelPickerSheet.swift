@@ -75,7 +75,7 @@ struct ModelPickerSheet: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(BouncyButtonStyle(scale: 0.97))
                         }
                     }
                 }
@@ -123,7 +123,7 @@ struct ModelPickerSheet: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(BouncyButtonStyle(scale: 0.97))
                         }
 
                         if filteredModels.isEmpty {

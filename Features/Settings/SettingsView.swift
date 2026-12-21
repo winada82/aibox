@@ -41,7 +41,7 @@ struct SettingsView: View {
                 } label: {
                     providerRow(provider)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BouncyButtonStyle(scale: 0.98))
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
                         settings.deleteProvider(provider.id)
@@ -175,13 +175,22 @@ struct SettingsView: View {
                             ProgressView()
                                 .scaleEffect(0.7)
                             Text("合成中，点按停止")
-                                .font(.footnote)
+                                .font(.footnote.weight(.medium))
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.orange.opacity(0.16)))
                     } else {
                         Label("试听", systemImage: "speaker.wave.2.fill")
-                            .font(.footnote)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Color.accentColor))
+                            .shadow(color: Color.accentColor.opacity(0.3), radius: 6, y: 2)
                     }
                 }
+                .buttonStyle(BouncyButtonStyle(scale: 0.88))
                 Text("默认连接 https://fuxina.com:9102 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -202,8 +211,12 @@ struct SettingsView: View {
                 speech.runSpeakerSelfTest()
             } label: {
                 Label("扬声器自检", systemImage: "speaker.wave.2.circle")
-                    .font(.footnote)
+                    .font(.footnote.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
             }
+            .buttonStyle(BouncyButtonStyle(scale: 0.9))
         }
     }
 
@@ -244,7 +257,7 @@ struct SettingsView: View {
                                 .lineLimit(2)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.98))
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             settings.deletePromptTemplate(template.id)
@@ -447,7 +460,7 @@ struct ProviderEditorView: View {
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(BouncyButtonStyle(scale: 0.97))
                         }
 
                         if filteredModels.isEmpty {

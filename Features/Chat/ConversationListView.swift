@@ -16,7 +16,7 @@ struct ConversationListView: View {
                 } label: {
                     row(conversation)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BouncyButtonStyle(scale: 0.98))
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
                         chat.deleteConversation(conversation.id)
@@ -41,6 +41,7 @@ struct ConversationListView: View {
                 } label: {
                     Image(systemName: "gearshape")
                 }
+                .buttonStyle(BouncyButtonStyle(scale: 0.85))
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -49,6 +50,7 @@ struct ConversationListView: View {
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
+                .buttonStyle(BouncyButtonStyle(scale: 0.85))
             }
         }
         .safeAreaInset(edge: .bottom) {

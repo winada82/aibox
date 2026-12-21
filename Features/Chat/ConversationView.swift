@@ -24,7 +24,7 @@ struct ConversationView: View {
     @ObservedObject private var speechPlayer = SpeechPlayer.shared
     @FocusState private var inputFocused: Bool
 
-    private enum VoiceTurnState { case idle, listening, thinking, speaking, ready }
+    private enum VoiceTurnState: Equatable { case idle, listening, thinking, speaking, ready }
     @State private var voiceMode = false
     @AppStorage("voiceAutoMode") private var autoModeEnabled = false
     @State private var lastTranscriptChange = Date()
@@ -43,7 +43,6 @@ struct ConversationView: View {
     @State private var bargeStartedAt = Date()
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
-    @State private var pulseScale: CGFloat = 1.0
     @State private var isHolding = false
     @State private var holdCancel = false
     @State private var holdStartY: CGFloat = 0
@@ -110,7 +109,7 @@ struct ConversationView: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BouncyButtonStyle(scale: 0.94))
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -210,11 +209,17 @@ struct ConversationView: View {
                             ForEach(conversation.messages) { message in
                                 MessageBubble(message: message, conversationID: conversationID)
                                     .id(message.id)
+                                    .transition(.asymmetric(
+                                        insertion: .opacity.combined(with: .move(edge: .bottom)),
+                                        removal: .opacity
+                                    ))
                             }
                             Color.clear
                                 .frame(height: 1)
                                 .id("bottom")
                         }
+                        .animation(.spring(response: 0.4, dampingFraction: 0.85),
+                                   value: conversation.messages.count)
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                         .padding(.bottom, 8)
@@ -282,25 +287,19 @@ struct ConversationView: View {
 
     private var voiceModeCard: some View {
         VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill((turnState == .speaking ? Color.orange : Color.accentColor).opacity(0.15))
-                    .frame(width: 76, height: 76)
-                    .scaleEffect(pulseScale)
-                Image(systemName: turnIcon)
-                    .font(.system(size: 30))
-                    .foregroundStyle(turnState == .speaking ? Color.orange : Color.accentColor)
-            }
-            .onTapGesture {
-                // 自动对话模式下朗读中点按圆圈：跳过朗读，立即继续听
-                if autoModeEnabled, speechPlayer.speakingMessageID != nil {
-                    speechPlayer.stop()
+            VoiceOrbView(mode: orbMode)
+                .onTapGesture {
+                    // 自动对话模式下朗读中点按光球：跳过朗读，立即继续听
+                    if autoModeEnabled, speechPlayer.speakingMessageID != nil {
+                        speechPlayer.stop()
+                    }
                 }
-            }
 
             Text(statusText)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .contentTransition(.opacity)
+                .animation(.easeInOut(duration: 0.25), value: statusText)
 
             if turnState == .listening {
                 Text(liveText.isEmpty ? (autoModeEnabled ? "请说话…" : "请说话，说完自动发送") : liveText)
@@ -337,10 +336,13 @@ struct ConversationView: View {
                         finishVoiceTurn()
                     } label: {
                         Image(systemName: "paperplane.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(Color.accentColor)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Circle().fill(Color.accentColor))
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 8, y: 3)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.82))
                     .disabled(liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
                 }
                 if turnState == .ready && !autoModeEnabled {
@@ -351,10 +353,12 @@ struct ConversationView: View {
                         speechPlayer.stop()
                     } label: {
                         Label("跳过朗读", systemImage: "forward.fill")
-                            .font(.footnote)
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.86))
 
                     if !autoModeEnabled {
                         holdToTalkButton
@@ -364,30 +368,36 @@ struct ConversationView: View {
                     || (autoModeEnabled && turnState == .listening) {
                     PhotosPicker(selection: $pickerItems, maxSelectionCount: 6, matching: .images) {
                         Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 22))
+                            .font(.system(size: 20))
                             .foregroundStyle(Color.accentColor)
+                            .frame(width: 44, height: 44)
+                            .background(Circle().fill(Color.accentColor.opacity(0.12)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.85))
                     .disabled(pendingAttachments.count >= 6 || isLoadingImages)
 
                     Button {
                         showCamera = true
                     } label: {
                         Image(systemName: "camera.fill")
-                            .font(.system(size: 20))
+                            .font(.system(size: 19))
                             .foregroundStyle(Color.accentColor)
+                            .frame(width: 44, height: 44)
+                            .background(Circle().fill(Color.accentColor.opacity(0.12)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.85))
                     .disabled(pendingAttachments.count >= 6)
                 }
                 Button {
                     exitVoiceMode()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 26))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 38, height: 38)
+                        .background(Circle().fill(Color.primary.opacity(0.07)))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BouncyButtonStyle(scale: 0.8))
             }
         }
         .padding(.vertical, 18)
@@ -395,9 +405,6 @@ struct ConversationView: View {
         .background(.thinMaterial)
         .onAppear {
             voice.onEngineRestarted = { SpeechPlayer.shared.resumeEnginePlayback() }
-            withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
-                pulseScale = 1.12
-            }
         }
     }
 
@@ -414,23 +421,26 @@ struct ConversationView: View {
         }
     }
 
-    private var turnIcon: String {
+    private var orbMode: VoiceOrbMode {
         switch turnState {
-        case .listening: return "waveform"
-        case .thinking: return "brain.head.profile"
-        case .speaking: return "speaker.wave.2.fill"
-        case .ready: return "mic.fill"
-        case .idle: return "mic.fill"
+        case .listening: return .listening
+        case .thinking: return .thinking
+        case .speaking: return .speaking
+        case .ready, .idle: return .idle
         }
     }
 
     private var holdToTalkButton: some View {
         Text("按住说话")
-            .font(.footnote)
+            .font(.footnote.weight(.semibold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
             .background(Capsule().fill(Color.accentColor))
+            .shadow(color: Color.accentColor.opacity(isHolding ? 0.5 : 0.2),
+                    radius: isHolding ? 10 : 4, y: 2)
+            .scaleEffect(isHolding ? 1.08 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isHolding)
             .contentShape(Capsule())
             .gesture(holdToTalkGesture)
     }
@@ -460,9 +470,10 @@ struct ConversationView: View {
                 }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 19, weight: .medium))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.primary.opacity(0.06)))
                     .contentShape(Rectangle())
             }
             .disabled(chat.isStreaming)
@@ -480,10 +491,10 @@ struct ConversationView: View {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color(.systemBackground))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 32, height: 32)
                             .background(Circle().fill(Color.primary))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.8))
                 } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
                     Button {
                         send()
@@ -491,15 +502,19 @@ struct ConversationView: View {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color(.systemBackground))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 32, height: 32)
                             .background(Circle().fill(Color.primary))
+                            .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(BouncyButtonStyle(scale: 0.8))
                 } else {
                     Image(systemName: isHolding ? "waveform" : "mic.fill")
-                        .font(.system(size: 17))
-                        .foregroundStyle(isHolding ? Color.accentColor : Color.secondary)
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isHolding ? Color.white : Color.primary.opacity(0.75))
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(isHolding ? Color.accentColor : Color.primary.opacity(0.08)))
+                        .scaleEffect(isHolding ? 1.12 : 1.0)
+                        .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isHolding)
                         .contentShape(Circle())
                         .gesture(holdToTalkGesture)
                 }
@@ -957,7 +972,6 @@ struct ConversationView: View {
     private func exitVoiceMode() {
         voiceMode = false
         turnState = .idle
-        pulseScale = 1.0
         isHolding = false
         autoListenGeneration += 1
         voice.stop()
