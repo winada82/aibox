@@ -19,10 +19,34 @@ enum CosyVoiceTTS {
         VoiceOption(id: "zh_classic", name: "古风女声"),
     ]
 
-    enum CosyVoiceError: Error {
+    enum CosyVoiceError: LocalizedError {
         case badURL
         case badResponse(Int)
         case noAudio
+
+        var errorDescription: String? {
+            switch self {
+            case .badURL:
+                return "语音服务地址无效，请检查设置里的服务地址"
+            case .badResponse(let code):
+                return "语音服务返回错误（HTTP \(code)）"
+            case .noAudio:
+                return "语音服务没有返回音频"
+            }
+        }
+    }
+
+    /// 规范化服务地址：去掉空白、中文标点等非法字符；
+    /// 解析失败时退回默认地址，避免整条朗读链路直接报错
+    static func normalizeServerURL(_ raw: String) -> String {
+        var base = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        base = base.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#[]@!$&'()*+,;=%")
+        base = base.unicodeScalars.filter { allowed.contains($0) }.reduce(into: "") { $0.unicodeScalars.append($1) }
+        if base.isEmpty { return defaultServerURL }
+        if URL(string: base) == nil { return defaultServerURL }
+        return base
     }
 
     /// 服务端模型信息（/v1/model）
@@ -35,9 +59,7 @@ enum CosyVoiceTTS {
     /// 拉取服务端音色列表（/v1/voices）：
     /// 服务端新增音色（如换模型、加重音色）后，App 打开设置自动同步，无需升级安装包
     static func fetchVoices(serverURL: String) async throws -> [VoiceOption] {
-        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let target = base.isEmpty ? defaultServerURL : base
+        let target = normalizeServerURL(serverURL)
         guard let url = URL(string: target + "/v1/voices") else {
             throw CosyVoiceError.badURL
         }
@@ -65,9 +87,7 @@ enum CosyVoiceTTS {
 
     /// 拉取服务端模型信息（/v1/model）
     static func fetchModelInfo(serverURL: String) async throws -> ModelInfo {
-        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let target = base.isEmpty ? defaultServerURL : base
+        let target = normalizeServerURL(serverURL)
         guard let url = URL(string: target + "/v1/model") else {
             throw CosyVoiceError.badURL
         }
@@ -87,9 +107,8 @@ enum CosyVoiceTTS {
     static func synthesize(text: String, serverURL: String, voice: String,
                            model: String = "cosyvoice2",
                            onTask: ((URLSessionTask) -> Void)? = nil) async throws -> Data {
-        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        guard !base.isEmpty, let url = URL(string: base + "/v1/audio/speech") else {
+        let base = normalizeServerURL(serverURL)
+        guard let url = URL(string: base + "/v1/audio/speech") else {
             throw CosyVoiceError.badURL
         }
         var request = URLRequest(url: url)
@@ -136,9 +155,8 @@ enum CosyVoiceTTS {
     static func synthesizeStream(text: String, serverURL: String, voice: String,
                                  model: String = "cosyvoice2",
                                  onChunk: @escaping (Data) -> Void) async throws {
-        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        guard !base.isEmpty, let url = URL(string: base + "/v1/audio/speech/stream") else {
+        let base = normalizeServerURL(serverURL)
+        guard let url = URL(string: base + "/v1/audio/speech/stream") else {
             throw CosyVoiceError.badURL
         }
         var request = URLRequest(url: url)

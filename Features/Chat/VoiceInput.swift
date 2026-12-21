@@ -145,21 +145,15 @@ final class VoiceInputManager: NSObject, ObservableObject {
         recognitionRequest = request
         requestBox.setRequest(request)
 
-        // 录音路由可能尚未就绪（例如刚结束朗读、会话正在切换），此时
-        // outputFormat 会返回全 0 的格式，installTap 遇到非法格式会直接抛
-        // OC 异常闪退。先校验，非法时重新激活会话再试一次。
-        var recordingFormat = inputNode.outputFormat(forBus: 0)
-        if recordingFormat.sampleRate <= 0 || recordingFormat.channelCount <= 0 {
-            try? recordSession.setActive(false)
-            try? recordSession.setActive(true)
-            recordingFormat = inputNode.outputFormat(forBus: 0)
-        }
-        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
+        // 录音路由可能尚未就绪：刚装完 App 第一次开麦时权限刚授予、输入路由
+        // 还没建立（outputFormat 返回全 0），或刚结束朗读正在切换会话。
+        // 非法格式下 installTap 会直接抛 OC 异常闪退，这里等待路由就绪再装。
+        guard let recordingFormat = waitForRecordingFormat(inputNode, session: recordSession) else {
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
         onSilenceHandler = onSilence
-        guard installInputTap() else {
+        guard installInputTap(format: recordingFormat) else {
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
@@ -249,9 +243,29 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 新音频——到达识别器的是近静音乱码，人声完全听不到（build 21 实测
     /// 电平掉到 2e-6）。配置变化后必须用本方法重装
     @discardableResult
-    private func installInputTap() -> Bool {
+    /// 等待录音路由就绪：首次安装后第一次开麦时，权限刚授予、输入路由还没
+    /// 建立，outputFormat 会短暂返回 0 采样率。这里反复等待并重新激活会话，
+    /// 最多约 1.2 秒；超时才提示"麦克风初始化失败"。
+    private func waitForRecordingFormat(_ inputNode: AVAudioInputNode,
+                                         session: AVAudioSession) -> AVAudioFormat? {
+        for attempt in 0..<10 {
+            let format = inputNode.outputFormat(forBus: 0)
+            if format.sampleRate > 0, format.channelCount > 0 {
+                return format
+            }
+            if attempt == 1 || attempt == 5 {
+                // 路由卡住时重新激活会话，逼系统重建输入链路
+                try? session.setActive(false)
+                try? session.setActive(true)
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+        return nil
+    }
+
+    private func installInputTap(format explicitFormat: AVAudioFormat? = nil) -> Bool {
         let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
+        let format = explicitFormat ?? inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
             return tapInstalled

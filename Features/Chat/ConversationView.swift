@@ -713,7 +713,7 @@ struct ConversationView: View {
         // 双保险：打断后发送前，若文字与朗读内容三元组重合度过高，判定为残留回声，丢弃不发。
         //（build 16 的字级判据已放弃：长朗读的原文覆盖大部分常用字，会误丢真人说的话）
         if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
-            if gramOverlap(text, interruptedSpoken) >= 0.35 {
+            if looksLikeEcho(text, interruptedSpoken) {
                 DiagReport.send("barge-discard text=<\(text.prefix(30))>")
                 didBargeInterrupt = false
                 interruptedSpoken = ""
@@ -863,11 +863,11 @@ struct ConversationView: View {
             guard bargePendingDelta.count >= 3 else { return }
             let candidate = bargePendingDelta
             let rawCandidate = bargePendingRaw
-            if isEchoDelta(candidate, spoken: spoken) {
+            if looksLikeEcho(candidate, spoken: spoken) {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(candidate.prefix(16))> tx=<\(raw.prefix(24))>")
+                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(candidate.prefix(16))> tx=<\(raw.prefix(24))> cov=\(bigramCoverage(candidate, spoken)) lcs=\(longestCommonSubstring(candidate, spoken))")
                 }
                 bargePendingDelta = ""
                 bargePendingRaw = ""
@@ -908,17 +908,63 @@ struct ConversationView: View {
         String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    /// 判断增量识别文字是否为朗读回声：落在朗读文本内 / 三元组重合度过高 → 回声。
+    /// 判断识别文字是否为朗读回声。四重判据（任一命中即判回声）：
+    ///   1) 归一化后完全落在朗读文本里
+    ///   2) 三元组重合度 ≥ 0.3
+    ///   3) 二字覆盖率 ≥ 0.6（识别器复读朗读内容时会拼出"雨后雨后的雨"这种
+    ///      重复片段，三元组对不上，但几乎每个二字都在朗读原文里）
+    ///   4) 最长公共子串 ≥3 字且占识别文字一半以上
     /// 调用方已把增量累积到 ≥3 字（单字打断词除外）——build 23 实测 AEC 生效后
     /// 识别器仍按 1-2 字增量吐字，旧"过短=回声"规则会把真人整句逐字吞掉
-    private func isEchoDelta(_ delta: String, spoken: String) -> Bool {
+    private func looksLikeEcho(_ text: String, spoken: String) -> Bool {
+        let delta = normalizeForEchoFilter(text)
+        let ref = normalizeForEchoFilter(spoken)
         guard !delta.isEmpty else { return true }
-        guard !spoken.isEmpty else { return false }
-        if spoken.contains(delta) { return true }
+        guard !ref.isEmpty else { return false }
+        if ref.contains(delta) { return true }
         guard delta.count >= 3 else { return true }
         // 阈值 0.3：真机实测走样回声的三元组重合度约 0.43；
         // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤
-        return gramOverlap(delta, spoken) >= 0.3
+        if gramOverlap(delta, ref) >= 0.3 { return true }
+        if bigramCoverage(delta, ref) >= 0.6 { return true }
+        let lcs = longestCommonSubstring(delta, ref)
+        if lcs >= 3, Double(lcs) / Double(delta.count) >= 0.5 { return true }
+        return false
+    }
+
+    /// 二字覆盖率：a 的每个 2 字片段出现在 b 中的比例
+    private func bigramCoverage(_ a: String, _ b: String) -> Double {
+        let chars = Array(a)
+        guard chars.count >= 2, !b.isEmpty else { return 0 }
+        var hits = 0
+        var total = 0
+        for index in 0...(chars.count - 2) {
+            total += 1
+            let gram = String(chars[index]) + String(chars[index + 1])
+            if b.contains(gram) { hits += 1 }
+        }
+        guard total > 0 else { return 0 }
+        return Double(hits) / Double(total)
+    }
+
+    /// 最长公共子串长度（按字符计）
+    private func longestCommonSubstring(_ a: String, _ b: String) -> Int {
+        let x = Array(a)
+        let y = Array(b)
+        guard !x.isEmpty, !y.isEmpty else { return 0 }
+        var previous = Array(repeating: 0, count: y.count + 1)
+        var best = 0
+        for i in 1...x.count {
+            var current = Array(repeating: 0, count: y.count + 1)
+            for j in 1...y.count {
+                if x[i - 1] == y[j - 1] {
+                    current[j] = previous[j - 1] + 1
+                    if current[j] > best { best = current[j] }
+                }
+            }
+            previous = current
+        }
+        return best
     }
 
     /// 三元组重合度：a 的每 3 字片段出现在 b 中的比例
