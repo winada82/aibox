@@ -4,7 +4,7 @@ import Foundation
 /// 服务端把文本合成为 WAV 返回，音质接近豆包，支持内置中英文音色。
 enum CosyVoiceTTS {
     /// 默认服务地址：自建服务器上的 CosyVoice2（nginx 反代 9102 → 9002，CPU/内存模式）
-    static let defaultServerURL = "https://fuxina.com:9102"
+    static let defaultServerURL = "https://fuxina.com:9103"
 
     struct VoiceOption: Identifiable, Hashable {
         let id: String
@@ -20,8 +20,8 @@ enum CosyVoiceTTS {
     }
 
     static let serverPresets: [ServerPreset] = [
-        ServerPreset(id: "main", name: "CosyVoice2 · fuxina.com:9102", url: defaultServerURL),
-        ServerPreset(id: "cv3", name: "CosyVoice3 · fuxina.com:9103", url: "https://fuxina.com:9103"),
+        ServerPreset(id: "main", name: "CosyVoice3 · fuxina.com:9103", url: defaultServerURL),
+        ServerPreset(id: "sft", name: "CosyVoice 300M-SFT · fuxina.com:9104", url: "https://fuxina.com:9104"),
     ]
 
     static let voiceOptions: [VoiceOption] = [
