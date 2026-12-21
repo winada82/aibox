@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var modelInfo: CosyVoiceTTS.ModelInfo? = nil
     @State private var voiceSyncToken = 0
     @State private var showingAddServer = false
+    @State private var editingServer: TTSServerEntry?
 
     var body: some View {
         Form {
@@ -47,6 +48,24 @@ struct SettingsView: View {
                 settings.settings.ttsServerURL = entry.url
                 settings.persist()
                 voiceSyncToken += 1
+            }
+        }
+        .sheet(item: $editingServer) { server in
+            AddTTSServerSheet(initialName: server.name, initialURL: server.url, title: "编辑服务器") { name, url in
+                let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedURL.isEmpty else { return }
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let newName = trimmedName.isEmpty ? trimmedURL : trimmedName
+                guard let idx = settings.settings.customTTSServers.firstIndex(where: { $0.id == server.id }) else { return }
+                let wasSelected = CosyVoiceTTS.normalizeServerURL(settings.settings.ttsServerURL)
+                    == CosyVoiceTTS.normalizeServerURL(server.url)
+                settings.settings.customTTSServers[idx].name = newName
+                settings.settings.customTTSServers[idx].url = trimmedURL
+                if wasSelected {
+                    settings.settings.ttsServerURL = trimmedURL
+                }
+                settings.persist()
+                if wasSelected { voiceSyncToken += 1 }
             }
         }
     }
@@ -137,7 +156,7 @@ struct SettingsView: View {
     private var voiceSection: some View {
         Section("朗读音色") {
             Picker("引擎", selection: $settings.settings.ttsEngine) {
-                Text("豆包级·自部署").tag("cosyvoice")
+                Text("自部署").tag("cosyvoice")
                 Text("神经网络·自然（需网络）").tag("edge")
                 Text("系统语音·离线").tag("system")
             }
@@ -193,11 +212,20 @@ struct SettingsView: View {
                         }
                 }
                 if let selectedCustom = selectedCustomServer {
-                    Button(role: .destructive) {
-                        deleteCustomServer(selectedCustom)
-                    } label: {
-                        Label("删除自定义服务器「\(selectedCustom.name)」", systemImage: "trash")
-                            .font(.footnote)
+                    HStack {
+                        Button {
+                            editingServer = selectedCustom
+                        } label: {
+                            Label("编辑「\(selectedCustom.name)」", systemImage: "pencil")
+                                .font(.footnote)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            deleteCustomServer(selectedCustom)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                                .font(.footnote)
+                        }
                     }
                 }
                 HStack {
@@ -840,10 +868,23 @@ struct ProviderEditorView: View {
 
 /// 添加自定义朗读音色服务器
 struct AddTTSServerSheet: View {
+    var initialName: String = ""
+    var initialURL: String = ""
+    var title: String = "添加服务器"
     var onSave: (String, String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var url = ""
+    @State private var name: String
+    @State private var url: String
+
+    init(initialName: String = "", initialURL: String = "", title: String = "添加服务器",
+         onSave: @escaping (String, String) -> Void) {
+        self.initialName = initialName
+        self.initialURL = initialURL
+        self.title = title
+        self.onSave = onSave
+        _name = State(initialValue: initialName)
+        _url = State(initialValue: initialURL)
+    }
 
     private var trimmedURL: String {
         url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -863,7 +904,7 @@ struct AddTTSServerSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("添加服务器")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
