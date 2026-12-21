@@ -115,6 +115,13 @@ struct PromptTemplate: Identifiable, Codable, Hashable {
     var content: String
 }
 
+/// 用户自定义的朗读音色服务器（设置里可添加多个，自动保存）
+struct TTSServerEntry: Codable, Hashable, Identifiable {
+    var id: String = UUID().uuidString
+    var name: String
+    var url: String
+}
+
 struct AppSettings: Codable {
     var providers: [ProviderProfile]
     var activeProviderID: String
@@ -125,9 +132,11 @@ struct AppSettings: Codable {
     var ttsVoice: String = "zh-CN-XiaoxiaoNeural"
     /// 自部署 CosyVoice2 服务地址（OpenAI 兼容 /v1/audio/speech）
     var ttsServerURL: String = ""
+    /// 用户手动添加的朗读音色服务器列表
+    var customTTSServers: [TTSServerEntry] = []
 
     private enum CodingKeys: String, CodingKey {
-        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL, customTTSServers
     }
 
     init(providers: [ProviderProfile],
@@ -137,7 +146,8 @@ struct AppSettings: Codable {
          promptTemplates: [PromptTemplate] = [],
          ttsEngine: String = "edge",
          ttsVoice: String = "zh-CN-XiaoxiaoNeural",
-         ttsServerURL: String = "") {
+         ttsServerURL: String = "",
+         customTTSServers: [TTSServerEntry] = []) {
         self.providers = providers
         self.activeProviderID = activeProviderID
         self.temperature = temperature
@@ -146,6 +156,7 @@ struct AppSettings: Codable {
         self.ttsEngine = ttsEngine
         self.ttsVoice = ttsVoice
         self.ttsServerURL = ttsServerURL
+        self.customTTSServers = customTTSServers
     }
 
     init(from decoder: Decoder) throws {
@@ -158,6 +169,7 @@ struct AppSettings: Codable {
         ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
         ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
         ttsServerURL = try container.decodeIfPresent(String.self, forKey: .ttsServerURL) ?? ""
+        customTTSServers = try container.decodeIfPresent([TTSServerEntry].self, forKey: .customTTSServers) ?? []
         // 已下线的引擎（qwen3 等）回退到 Edge 神经网络音色
         if ttsEngine != "edge", ttsEngine != "system", ttsEngine != "cosyvoice" {
             ttsEngine = "edge"
