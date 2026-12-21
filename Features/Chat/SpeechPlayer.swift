@@ -142,6 +142,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
         signalProbe?.envelope.snapshot() ?? []
     }
 
+    /// 最近实际播放出去的 PCM（8kHz，波形级回声判定用）
+    func outputPCMSnapshot() -> (samples: [Float], endTime: TimeInterval) {
+        signalProbe?.pcm.snapshot() ?? ([], 0)
+    }
+
     /// 引擎重启会停掉挂载的节点（openclaw 实证）：VPIO 重配置把引擎拉起来
     /// 之后需要重新 play()，否则朗读无声
     func resumeEnginePlayback() {
