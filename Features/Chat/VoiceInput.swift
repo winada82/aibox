@@ -93,10 +93,15 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         // 录音通道：麦克风 + 外放（不走听筒）
         let recordSession = AVAudioSession.sharedInstance()
-        // 上一次是朗读打断（VPIO）会话：关掉语音处理后输入节点格式会一直无效
-        // （v31 日志 mic-init-fail reason=format），复用旧引擎会连续开麦失败，
-        // 换一个干净引擎最可靠
-        if !echoCancellation, engineUsedVoiceProcessing {
+        // 切换 .voiceChat / .default 必须在会话停激活状态下改：激活状态下
+        // setCategory 可能被系统忽略——VPIO 开在 .default 下会把输入压到近静音
+        // （朗读中无法拾音），切回普通时又退不回 .default（输入格式无效 →
+        // 麦克风初始化失败），还可能残留听筒路由（朗读免提没了）
+        let comingFromVPIO = !echoCancellation
+            && (engineUsedVoiceProcessing || recordSession.mode == .voiceChat)
+        if comingFromVPIO {
+            try? recordSession.setActive(false)
+            // 上一次是朗读打断（VPIO）会话：旧引擎输入节点格式失效，换新引擎
             rebuildAudioEngine()
             DiagReport.send("engine-rebuilt after-vpio")
         }
@@ -107,6 +112,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
             // 单元对不齐参考信号，会把整个输入通路压到近静音（build 21/22 实测
             // 电平掉到 2e-6，识别器只收到乱码）。overrideOutputAudioPort(.speaker)
             // 强制扬声器输出，避免 build 12「通话通道」的听筒/静音问题
+            if recordSession.mode != .voiceChat {
+                try? recordSession.setActive(false)
+            }
             try? recordSession.setCategory(.playAndRecord, mode: .voiceChat,
                                            options: [.defaultToSpeaker, .allowBluetooth])
             try? recordSession.setPreferredSampleRate(48000)
@@ -118,6 +126,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
         } else {
             try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
             try? recordSession.setActive(true)
+            try? recordSession.overrideOutputAudioPort(.speaker)
             if inputNode.isVoiceProcessingEnabled {
                 // 上一次朗读会话的残留：关掉语音处理，普通拾音回到干净状态
                 try? inputNode.setVoiceProcessingEnabled(false)
@@ -166,7 +175,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
         // 用过期格式装 tap（那会直接抛 OC 异常闪退）。
         onSilenceHandler = onSilence
         guard installInputTap() else {
-            DiagReport.send("mic-init-fail reason=format aec=\(echoCancellationActive)")
+            let bad = inputNode.outputFormat(forBus: 0)
+            DiagReport.send("mic-init-fail reason=format sr=\(Int(bad.sampleRate)) ch=\(bad.channelCount) mode=\(recordSession.mode.rawValue) aec=\(echoCancellationActive)")
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
@@ -277,19 +287,25 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 电平掉到 2e-6）。配置变化后必须用本方法重装
     @discardableResult
     /// 等待录音路由就绪：首次安装后第一次开麦时，权限刚授予、输入路由还没
-    /// 建立，outputFormat 会短暂返回 0 采样率。这里反复等待并重新激活会话，
+    /// 建立，outputFormat 会短暂返回 0 采样率。这里反复等待并重新配置会话，
     /// 最多约 1.2 秒；超时才提示"麦克风初始化失败"。
+    /// mode 传当前应有的会话模式（VPIO 打断会话是 .voiceChat，普通拾音是 .default）。
     private func waitForRecordingFormat(_ inputNode: AVAudioInputNode,
-                                         session: AVAudioSession) -> AVAudioFormat? {
+                                         session: AVAudioSession,
+                                         mode: AVAudioSession.Mode) -> AVAudioFormat? {
         for attempt in 0..<10 {
             let format = inputNode.outputFormat(forBus: 0)
             if format.sampleRate > 0, format.channelCount > 0 {
                 return format
             }
             if attempt == 1 || attempt == 5 {
-                // 路由卡住时重新激活会话，逼系统重建输入链路
+                // 路由卡住时停激活→按目标模式重设类别→再激活，逼系统重建输入链路，
+                // 同时用 overrideOutputAudioPort(.speaker) 保证外放而不是听筒
                 try? session.setActive(false)
+                try? session.setCategory(.playAndRecord, mode: mode,
+                                         options: [.defaultToSpeaker, .allowBluetooth])
                 try? session.setActive(true)
+                try? session.overrideOutputAudioPort(.speaker)
             }
             Thread.sleep(forTimeInterval: 0.12)
         }
@@ -301,7 +317,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
         // 每次都按「当前」输入格式安装；格式还没就绪时等一会（首次授权、
         // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
         // 调 installTap 触发 OC 异常闪退
-        guard let format = waitForRecordingFormat(inputNode, session: AVAudioSession.sharedInstance()) else {
+        let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
+        guard let format = waitForRecordingFormat(inputNode, session: AVAudioSession.sharedInstance(), mode: mode) else {
             // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
             return tapInstalled
         }
