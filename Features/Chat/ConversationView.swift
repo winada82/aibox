@@ -43,6 +43,8 @@ struct ConversationView: View {
     @State private var bargeStartedAt = Date()
     /// 声学回声相关度（麦克风包络 vs 扬声器输出包络），≥0.55 判定为回声
     @State private var echoCorrelation: Double = 0
+    /// 打断瞬间的麦克风峰值电平：≥0.03 说明有真人在说话，发送前不再用文字重合度丢弃
+    @State private var bargeInterruptPeak: Float = 0
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var isHolding = false
@@ -730,7 +732,8 @@ struct ConversationView: View {
         }
         // 双保险：打断后发送前，若文字与朗读内容三元组重合度过高，判定为残留回声，丢弃不发。
         //（build 16 的字级判据已放弃：长朗读的原文覆盖大部分常用字，会误丢真人说的话）
-        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
+        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4,
+           bargeInterruptPeak < 0.03 {
             if looksLikeEcho(text, spoken: interruptedSpoken) {
                 DiagReport.send("barge-discard text=<\(text.prefix(30))>")
                 didBargeInterrupt = false
@@ -769,6 +772,7 @@ struct ConversationView: View {
         bargeHadTx = false
         bargeStartedAt = Date()
         echoCorrelation = 0
+        bargeInterruptPeak = 0
         voice.start(
             onTranscript: { text in
                 lastBargeTx = Date()
@@ -887,6 +891,7 @@ struct ConversationView: View {
                 DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
                 bargePendingDelta = ""
                 bargePendingRaw = ""
+                bargeInterruptPeak = voice.micProbe.recentPeak
                 turnState = .listening
                 bargeUserText = rawDelta
                 liveText = bargeUserText
@@ -928,7 +933,10 @@ struct ConversationView: View {
             guard bargePendingDelta.count >= 3 else { return }
             let candidate = bargePendingDelta
             let rawCandidate = bargePendingRaw
-            if looksLikeEcho(candidate, spoken: spoken) {
+            // 麦克风电平明显有人声（peak≥0.03）时不跑文字重合度过滤：
+            // 真人说的话可能正好和朗读原文用词相同（v45 现场"北京的"被 cov=1.0 吞掉）
+            let loudVoice = peak >= 0.03
+            if !loudVoice, looksLikeEcho(candidate, spoken: spoken) {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
@@ -943,6 +951,7 @@ struct ConversationView: View {
             // 当前识别会话保持不中断，用户可以继续把话说完
             bargePendingDelta = ""
             bargePendingRaw = ""
+            bargeInterruptPeak = peak
             turnState = .listening
             bargeUserText = rawCandidate
             liveText = bargeUserText
