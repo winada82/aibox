@@ -8,9 +8,12 @@ final class SignalProbe: @unchecked Sendable {
     private(set) var hadSignal = false
     /// 输出包络（回声检测对比用）
     let envelope = EnvelopeRingBuffer()
+    /// 输出 PCM（8kHz 降采样）：波形级回声判定用
+    let pcm = PCMRingBuffer()
 
     func feed(_ buffer: AVAudioPCMBuffer) {
         envelope.append(buffer: buffer)
+        pcm.append(buffer: buffer)
         if let ch = buffer.floatChannelData?[0] {
             let n = Int(buffer.frameLength)
             var i = 0
