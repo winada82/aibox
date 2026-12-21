@@ -43,6 +43,8 @@ struct ConversationView: View {
     @State private var bargeStartedAt = Date()
     /// 声学回声相关度（麦克风包络 vs 扬声器输出包络），≥0.55 判定为回声
     @State private var echoCorrelation: Double = 0
+    /// 波形级回声相关度（麦克风 PCM vs 输出 PCM）：回声是同一段波形，相关度高
+    @State private var echoWaveCorrelation: Double = 0
     /// 打断瞬间的麦克风峰值电平：≥0.03 说明有真人在说话，发送前不再用文字重合度丢弃
     @State private var bargeInterruptPeak: Float = 0
     @State private var turnState: VoiceTurnState = .idle
@@ -772,6 +774,7 @@ struct ConversationView: View {
         bargeHadTx = false
         bargeStartedAt = Date()
         echoCorrelation = 0
+        echoWaveCorrelation = 0
         bargeInterruptPeak = 0
         voice.start(
             onTranscript: { text in
@@ -830,6 +833,9 @@ struct ConversationView: View {
                 } else {
                     echoCorrelation = EchoDetector.correlation(mic: mic, output: out)
                 }
+                // 波形级互相关：区分「真人说话叠在回声上」和「纯回声」
+                echoWaveCorrelation = EchoDetector.waveCorrelation(
+                    mic: voice.micPCMSnapshot(), out: speechPlayer.outputPCMSnapshot())
             }
         }
     }
@@ -847,7 +853,7 @@ struct ConversationView: View {
                 guard generation == autoListenGeneration else { return }
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 guard !restarted else { return }
-                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) peak=\(String(format: "%.4f", voice.micProbe.recentPeak)) corr=\(String(format: "%.2f", echoCorrelation)) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
+                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) peak=\(String(format: "%.4f", voice.micProbe.recentPeak)) corr=\(String(format: "%.2f", echoCorrelation)) wcorr=\(String(format: "%.2f", echoWaveCorrelation)) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
                 let sinceTx = Date().timeIntervalSince(lastBargeTx)
                 let sinceStart = Date().timeIntervalSince(bargeStartedAt)
                 let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)
@@ -911,15 +917,19 @@ struct ConversationView: View {
             // 2) corr 在 0.35~0.55 且电平低 (<0.02) 的灰度区也判回声
             //    （v43 实测 corr=0.46 的"过来追"漏过）
             let peak = voice.micProbe.recentPeak
-            // 电平足够大（≥0.035）时认为有人在说话：真人声音叠在回声上，包络相关性
-            // 仍可能很高（v44 实测 peak=0.048 时 corr=0.91），此时不能再单凭相关性判回声
-            let acousticEcho = echoCorrelation >= 0.55 && peak < 0.035
+            let wcorr = echoWaveCorrelation
+            // 波形级判定（主判据）：麦克风里是播放的同一段波形 → 回声（≥0.35）；
+            // 真人说话时回声被稀释，波形相关通常很低（<0.25）。
+            // 包络相关仅做低音量时的兜底（v44/v46 的教训：包络相关 0.91 也可能
+            // 是「真人叠回声」，0.33 也可能是纯回声，必须用波形来分）
+            let acousticEcho = wcorr >= 0.35
+                || (echoCorrelation >= 0.55 && peak < 0.03)
+                || (echoCorrelation >= 0.35 && peak < 0.02)
             let quietHallucination = peak < 0.005
-            let weakCorrQuiet = echoCorrelation >= 0.35 && peak < 0.02
-            if acousticEcho || quietHallucination || weakCorrQuiet {
+            if acousticEcho || quietHallucination {
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo-acoustic corr=\(String(format: "%.2f", echoCorrelation)) peak=\(String(format: "%.4f", peak)) lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))>")
+                    DiagReport.send("barge-echo-acoustic wcorr=\(String(format: "%.2f", wcorr)) corr=\(String(format: "%.2f", echoCorrelation)) peak=\(String(format: "%.4f", peak)) lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))>")
                 }
                 bargePendingDelta = ""
                 bargePendingRaw = ""
@@ -933,10 +943,10 @@ struct ConversationView: View {
             guard bargePendingDelta.count >= 3 else { return }
             let candidate = bargePendingDelta
             let rawCandidate = bargePendingRaw
-            // 麦克风电平明显有人声（peak≥0.03）时不跑文字重合度过滤：
-            // 真人说的话可能正好和朗读原文用词相同（v45 现场"北京的"被 cov=1.0 吞掉）
-            let loudVoice = peak >= 0.03
-            if !loudVoice, looksLikeEcho(candidate, spoken: spoken) {
+            // 波形不相关 + 电平够大 = 真人在说话：不跑文字重合度过滤，
+            // 避免真人说的词和朗读原文相同被吞（v45 现场"北京的"被 cov=1.0 吞掉）
+            let userVoiceLike = wcorr < 0.25 && peak >= 0.03
+            if !userVoiceLike, looksLikeEcho(candidate, spoken: spoken) {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
