@@ -918,12 +918,13 @@ struct ConversationView: View {
             //    （v43 实测 corr=0.46 的"过来追"漏过）
             let peak = voice.micProbe.recentPeak
             let wcorr = echoWaveCorrelation
-            // 波形级判定（主判据）：麦克风里是播放的同一段波形 → 回声（≥0.35）；
-            // 真人说话时回声被稀释，波形相关通常很低（<0.25）。
-            // 包络相关仅做低音量时的兜底（v44/v46 的教训：包络相关 0.91 也可能
-            // 是「真人叠回声」，0.33 也可能是纯回声，必须用波形来分）
-            let acousticEcho = wcorr >= 0.35
-                || (echoCorrelation >= 0.55 && peak < 0.03)
+            // 实测数据（v43~v47 现场）：
+            //   真人说话时包络相关 0.00~0.24、peak ≥ 0.03
+            //   回声时包络相关 0.33~1.00、peak 可达 0.05（v46 "但这个" 0.33/0.0378，
+            //   v47 "好有首唐诗唐" 0.49/0.051，"过来追" 0.46）
+            // 波形互相关经 VPIO 后失真（回声只有 0.08~0.21），只留作辅助
+            let acousticEcho = (echoCorrelation >= 0.30 && peak < 0.05)
+                || wcorr >= 0.35
                 || (echoCorrelation >= 0.35 && peak < 0.02)
             let quietHallucination = peak < 0.005
             if acousticEcho || quietHallucination {
@@ -943,9 +944,10 @@ struct ConversationView: View {
             guard bargePendingDelta.count >= 3 else { return }
             let candidate = bargePendingDelta
             let rawCandidate = bargePendingRaw
-            // 波形不相关 + 电平够大 = 真人在说话：不跑文字重合度过滤，
-            // 避免真人说的词和朗读原文相同被吞（v45 现场"北京的"被 cov=1.0 吞掉）
-            let userVoiceLike = wcorr < 0.25 && peak >= 0.03
+            // 声学证据像真人（包络相关 <0.25 且音量够大）时跳过文字重合度过滤，
+            // 避免真人说的词和朗读原文相同被吞（v45 现场"北京的"被 cov=1.0 吞掉）；
+            // 包络相关 ≥0.25 时仍要跑文字过滤（回声文字多为朗读取词）
+            let userVoiceLike = echoCorrelation < 0.25 && peak >= 0.03
             if !userVoiceLike, looksLikeEcho(candidate, spoken: spoken) {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
