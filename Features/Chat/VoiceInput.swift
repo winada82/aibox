@@ -14,6 +14,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
     let micEnvelope = EnvelopeRingBuffer()
     /// 最近拾音包络快照
     var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
+    /// 麦克风 PCM（8kHz 降采样）：波形级回声判定用
+    let micPCM = PCMRingBuffer()
+    var micPCMSnapshot: (samples: [Float], endTime: TimeInterval) { micPCM.snapshot() }
 
     private var audioEngine = AVAudioEngine()
     /// 上一次会话是否启用过 VPIO（语音处理）。VPIO 会话结束后输入节点格式
@@ -101,7 +104,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
             && (engineUsedVoiceProcessing || recordSession.mode == .voiceChat)
         if comingFromVPIO {
             try? recordSession.setActive(false)
-            // 上一次是朗读打断（VPIO）会话：旧引擎输入节点格式失效，换新引擎
+            // 先把会话切到普通拾音模式并激活，再重建引擎：否则新引擎的输入节点
+            // 会绑定到旧的 voiceChat/未激活状态，格式缓存成 sr=0 ch=2
+            // （v46 日志 mic-init-fail 就发生在这里）
+            try? recordSession.setCategory(.playAndRecord, mode: .default,
+                                           options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+            try? recordSession.setActive(true)
+            try? recordSession.overrideOutputAudioPort(.speaker)
             rebuildAudioEngine()
             DiagReport.send("engine-rebuilt after-vpio")
         }
@@ -124,9 +133,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
             let outs = recordSession.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: "+")
             DiagReport.send("vp-session mode=\(recordSession.mode.rawValue) out=\(outs) sr=\(Int(recordSession.sampleRate))")
         } else {
-            try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
-            try? recordSession.setActive(true)
-            try? recordSession.overrideOutputAudioPort(.speaker)
+            if !comingFromVPIO {
+                try? recordSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+                try? recordSession.setActive(true)
+                try? recordSession.overrideOutputAudioPort(.speaker)
+            }
             if inputNode.isVoiceProcessingEnabled {
                 // 上一次朗读会话的残留：关掉语音处理，普通拾音回到干净状态
                 try? inputNode.setVoiceProcessingEnabled(false)
@@ -318,10 +329,20 @@ final class VoiceInputManager: NSObject, ObservableObject {
         // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
         // 调 installTap 触发 OC 异常闪退
         let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
-        guard let format = waitForRecordingFormat(inputNode, session: AVAudioSession.sharedInstance(), mode: mode) else {
+        let session = AVAudioSession.sharedInstance()
+        var format = waitForRecordingFormat(inputNode, session: session, mode: mode)
+        if format == nil, !echoCancellationActive {
+            // 新引擎的输入节点可能缓存了失效格式：重建引擎再等一次（VPIO 会话不重建，
+            // 以免丢掉语音处理配置）
+            DiagReport.send("mic-rebuild-retry mode=\(mode.rawValue)")
+            rebuildAudioEngine()
+            format = waitForRecordingFormat(audioEngine.inputNode, session: session, mode: mode)
+        }
+        guard let format else {
             // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
             return tapInstalled
         }
+        let inputNode = audioEngine.inputNode
         if tapInstalled {
             inputNode.removeTap(onBus: 0)
             tapInstalled = false
@@ -329,11 +350,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
         let box = requestBox
         let probe = micProbe
         let envelope = micEnvelope
+        let pcm = micPCM
         let detector = SilenceDetector()
         let onSilence = onSilenceHandler
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             box.append(buffer)
             envelope.append(buffer: buffer)
+            pcm.append(buffer: buffer)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
