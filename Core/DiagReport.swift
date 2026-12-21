@@ -9,12 +9,16 @@ enum DiagReport {
     }
 
     static func send(_ text: String) {
-        guard let url = URL(string: "https://fuxina.com:9102/diag") else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("[v\(version)] \(text)".utf8)
-        request.timeoutInterval = 10
-        URLSession.shared.dataTask(with: request).resume()
+        // 跟着当前朗读音色服务器地址走（9102 已下线，默认 9103；选 9104 时上报到 9104）
+        Task { @MainActor in
+            let base = CosyVoiceTTS.normalizeServerURL(SettingsStore.shared.settings.ttsServerURL)
+            guard let url = URL(string: base + "/diag") else { return }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("[v\(version)] \(text)".utf8)
+            request.timeoutInterval = 10
+            URLSession.shared.dataTask(with: request).resume()
+        }
     }
 }
