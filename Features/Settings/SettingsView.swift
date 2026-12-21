@@ -13,6 +13,7 @@ struct SettingsView: View {
     @State private var voiceStatus: String? = nil
     @State private var modelInfo: CosyVoiceTTS.ModelInfo? = nil
     @State private var voiceSyncToken = 0
+    @State private var showingAddServer = false
 
     var body: some View {
         Form {
@@ -35,6 +36,18 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showingTemplateAdd) {
             PromptTemplateEditorView(template: nil)
+        }
+        .sheet(isPresented: $showingAddServer) {
+            AddTTSServerSheet { name, url in
+                let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedURL.isEmpty else { return }
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let entry = TTSServerEntry(name: trimmedName.isEmpty ? trimmedURL : trimmedName, url: trimmedURL)
+                settings.settings.customTTSServers.append(entry)
+                settings.settings.ttsServerURL = entry.url
+                settings.persist()
+                voiceSyncToken += 1
+            }
         }
     }
 
@@ -157,7 +170,11 @@ struct SettingsView: View {
                     ForEach(CosyVoiceTTS.serverPresets) { preset in
                         Text(preset.name).tag(preset.id)
                     }
-                    Text("自定义").tag("custom")
+                    ForEach(settings.settings.customTTSServers) { server in
+                        Text(server.name).tag("custom:" + server.id)
+                    }
+                    Text("添加自定义服务器…").tag("__add__")
+                    Text("手动输入地址").tag("__manual__")
                 }
                 .task(id: voiceSyncToken) {
                     // 防抖：地址连续输入时只在停下后请求一次；进入设置页也会自动同步一次
@@ -165,7 +182,7 @@ struct SettingsView: View {
                     guard !Task.isCancelled else { return }
                     await syncVoices()
                 }
-                if serverSelection == "custom" {
+                if serverSelection == "__manual__" {
                     TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
@@ -174,6 +191,14 @@ struct SettingsView: View {
                             settings.persist()
                             voiceSyncToken += 1
                         }
+                }
+                if let selectedCustom = selectedCustomServer {
+                    Button(role: .destructive) {
+                        deleteCustomServer(selectedCustom)
+                    } label: {
+                        Label("删除自定义服务器「\(selectedCustom.name)」", systemImage: "trash")
+                            .font(.footnote)
+                    }
                 }
                 HStack {
                     Label("服务端音色", systemImage: "waveform")
@@ -240,7 +265,7 @@ struct SettingsView: View {
                     }
                 }
                 .buttonStyle(BouncyButtonStyle(scale: 0.88))
-                Text("可选主/备服务器或自定义地址；切换地址后自动拉取该服务的音色列表。服务不可用时自动回退系统语音。")
+                Text("可选内置服务器，或「添加自定义服务器」保存自己的地址；切换后自动拉取该服务的音色列表。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ttsDiagBlock
@@ -269,27 +294,63 @@ struct SettingsView: View {
         }
     }
 
-    /// 当前服务地址对应的预设 id（不在预设里则是自定义）
+    /// 当前服务地址对应的预设/自定义服务器 id
     private var serverSelection: String {
+        if let server = settings.settings.customTTSServers.first(where: {
+            CosyVoiceTTS.normalizeServerURL($0.url) == CosyVoiceTTS.normalizeServerURL(settings.settings.ttsServerURL)
+        }) {
+            return "custom:" + server.id
+        }
         let url = CosyVoiceTTS.normalizeServerURL(settings.settings.ttsServerURL)
         if let preset = CosyVoiceTTS.serverPresets.first(where: { $0.url == url }) {
             return preset.id
         }
-        return "custom"
+        return "__manual__"
+    }
+
+    /// 当前选中的是否是用户添加的自定义服务器
+    private var selectedCustomServer: TTSServerEntry? {
+        guard serverSelection.hasPrefix("custom:") else { return nil }
+        let id = String(serverSelection.dropFirst("custom:".count))
+        return settings.settings.customTTSServers.first(where: { $0.id == id })
     }
 
     private var serverSelectionBinding: Binding<String> {
         Binding(
             get: { serverSelection },
             set: { selected in
-                if let preset = CosyVoiceTTS.serverPresets.first(where: { $0.id == selected }) {
-                    settings.settings.ttsServerURL = preset.url
-                    settings.persist()
+                switch selected {
+                case "__add__":
+                    showingAddServer = true
+                case "__manual__":
+                    // 保留当前地址，显示手动输入框
+                    voiceSyncToken += 1
+                default:
+                    if selected.hasPrefix("custom:") {
+                        let id = String(selected.dropFirst("custom:".count))
+                        if let server = settings.settings.customTTSServers.first(where: { $0.id == id }) {
+                            settings.settings.ttsServerURL = server.url
+                            settings.persist()
+                            voiceSyncToken += 1
+                        }
+                    } else if let preset = CosyVoiceTTS.serverPresets.first(where: { $0.id == selected }) {
+                        settings.settings.ttsServerURL = preset.url
+                        settings.persist()
+                        voiceSyncToken += 1
+                    }
                 }
-                // 切到自定义时保留当前地址，显示输入框让用户自己改
-                voiceSyncToken += 1
             }
         )
+    }
+
+    private func deleteCustomServer(_ server: TTSServerEntry) {
+        settings.settings.customTTSServers.removeAll { $0.id == server.id }
+        if CosyVoiceTTS.normalizeServerURL(settings.settings.ttsServerURL)
+            == CosyVoiceTTS.normalizeServerURL(server.url) {
+            settings.settings.ttsServerURL = CosyVoiceTTS.defaultServerURL
+        }
+        settings.persist()
+        voiceSyncToken += 1
     }
 
     /// 服务端音色列表：拉取失败时回退到内置列表，保证离线也能选音色
@@ -775,3 +836,48 @@ struct ProviderEditorView: View {
 
 
 
+
+
+/// 添加自定义朗读音色服务器
+struct AddTTSServerSheet: View {
+    var onSave: (String, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var url = ""
+
+    private var trimmedURL: String {
+        url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("自定义语音服务器") {
+                    TextField("名称（可选，例如：家里服务器）", text: $name)
+                    TextField("地址，例如 https://example.com:9102", text: $url)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Text("需要兼容 /v1/voices、/v1/audio/speech（OpenAI 风格）。保存后会立即拉取该服务器的音色列表。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("添加服务器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(name, trimmedURL)
+                        dismiss()
+                    }
+                    .disabled(trimmedURL.isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
