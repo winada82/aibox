@@ -27,7 +27,7 @@ targets:
       properties:
         CFBundleDisplayName: AiBox
         CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "34"
+        CFBundleVersion: "35"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

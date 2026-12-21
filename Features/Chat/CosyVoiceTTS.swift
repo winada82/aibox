@@ -12,6 +12,18 @@ enum CosyVoiceTTS {
     }
 
     /// 自部署服务注册的音色（与服务端 /v1/voices 对应）
+    /// 预设语音服务地址：设置里一键切换，切换后自动拉取该服务的音色列表
+    struct ServerPreset: Identifiable, Hashable {
+        let id: String
+        let name: String
+        let url: String
+    }
+
+    static let serverPresets: [ServerPreset] = [
+        ServerPreset(id: "main", name: "主服务器 · fuxina.com", url: defaultServerURL),
+        ServerPreset(id: "backup", name: "备用服务器 · 43.108.111.204", url: "http://43.108.111.204:9102"),
+    ]
+
     static let voiceOptions: [VoiceOption] = [
         VoiceOption(id: "zh_natural", name: "自然女声"),
         VoiceOption(id: "zh_gangtai", name: "港台腔"),

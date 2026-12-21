@@ -153,20 +153,28 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             if settings.settings.ttsEngine == "cosyvoice" {
-                TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
-                    .keyboardType(.URL)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .onChange(of: settings.settings.ttsServerURL) { _, _ in
-                        settings.persist()
-                        voiceSyncToken += 1
+                Picker("服务地址", selection: serverSelectionBinding) {
+                    ForEach(CosyVoiceTTS.serverPresets) { preset in
+                        Text(preset.name).tag(preset.id)
                     }
-                    .task(id: voiceSyncToken) {
-                        // 防抖：地址连续输入时只在停下后请求一次；进入设置页也会自动同步一次
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        guard !Task.isCancelled else { return }
-                        await syncVoices()
-                    }
+                    Text("自定义").tag("custom")
+                }
+                .task(id: voiceSyncToken) {
+                    // 防抖：地址连续输入时只在停下后请求一次；进入设置页也会自动同步一次
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard !Task.isCancelled else { return }
+                    await syncVoices()
+                }
+                if serverSelection == "custom" {
+                    TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
+                        .keyboardType(.URL)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .onChange(of: settings.settings.ttsServerURL) { _, _ in
+                            settings.persist()
+                            voiceSyncToken += 1
+                        }
+                }
                 HStack {
                     Label("服务端音色", systemImage: "waveform")
                     Spacer()
@@ -232,7 +240,7 @@ struct SettingsView: View {
                     }
                 }
                 .buttonStyle(BouncyButtonStyle(scale: 0.88))
-                Text("默认连接 https://fuxina.com:9102 上的自建 CosyVoice2 服务，音质接近豆包；也可填自己的服务地址。服务不可用时自动回退系统语音。")
+                Text("可选主/备服务器或自定义地址；切换地址后自动拉取该服务的音色列表。服务不可用时自动回退系统语音。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ttsDiagBlock
@@ -259,6 +267,29 @@ struct SettingsView: View {
             }
             .buttonStyle(BouncyButtonStyle(scale: 0.9))
         }
+    }
+
+    /// 当前服务地址对应的预设 id（不在预设里则是自定义）
+    private var serverSelection: String {
+        let url = CosyVoiceTTS.normalizeServerURL(settings.settings.ttsServerURL)
+        if let preset = CosyVoiceTTS.serverPresets.first(where: { $0.url == url }) {
+            return preset.id
+        }
+        return "custom"
+    }
+
+    private var serverSelectionBinding: Binding<String> {
+        Binding(
+            get: { serverSelection },
+            set: { selected in
+                if let preset = CosyVoiceTTS.serverPresets.first(where: { $0.id == selected }) {
+                    settings.settings.ttsServerURL = preset.url
+                    settings.persist()
+                }
+                // 切到自定义时保留当前地址，显示输入框让用户自己改
+                voiceSyncToken += 1
+            }
+        )
     }
 
     /// 服务端音色列表：拉取失败时回退到内置列表，保证离线也能选音色
