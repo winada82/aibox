@@ -713,7 +713,7 @@ struct ConversationView: View {
         // 双保险：打断后发送前，若文字与朗读内容三元组重合度过高，判定为残留回声，丢弃不发。
         //（build 16 的字级判据已放弃：长朗读的原文覆盖大部分常用字，会误丢真人说的话）
         if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
-            if looksLikeEcho(text, interruptedSpoken) {
+            if looksLikeEcho(text, spoken: interruptedSpoken) {
                 DiagReport.send("barge-discard text=<\(text.prefix(30))>")
                 didBargeInterrupt = false
                 interruptedSpoken = ""
