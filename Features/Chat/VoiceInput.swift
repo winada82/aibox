@@ -15,7 +15,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 最近拾音包络快照
     var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
 
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
+    /// 上一次会话是否启用过 VPIO（语音处理）。VPIO 会话结束后输入节点格式
+    /// 会长期无效，必须重建引擎才能恢复正常拾音
+    private var engineUsedVoiceProcessing = false
     private var tapInstalled = false
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -90,6 +93,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         // 录音通道：麦克风 + 外放（不走听筒）
         let recordSession = AVAudioSession.sharedInstance()
+        // 上一次是朗读打断（VPIO）会话：关掉语音处理后输入节点格式会一直无效
+        // （v31 日志 mic-init-fail reason=format），复用旧引擎会连续开麦失败，
+        // 换一个干净引擎最可靠
+        if !echoCancellation, engineUsedVoiceProcessing {
+            rebuildAudioEngine()
+            DiagReport.send("engine-rebuilt after-vpio")
+        }
         let inputNode = audioEngine.inputNode
         if echoCancellation {
             // 全双工朗读打断会话（openclaw 全双工同款方案）：.voiceChat 模式让
@@ -131,6 +141,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
             }
         }
         echoCancellationActive = inputNode.isVoiceProcessingEnabled
+        engineUsedVoiceProcessing = echoCancellationActive
         if echoCancellationActive {
             installEngineRestartObserver()
         }
@@ -393,6 +404,22 @@ final class VoiceInputManager: NSObject, ObservableObject {
         isRecording = false
         errorMessage = nil
         return text
+    }
+
+    /// 重建音频引擎：VPIO 会话（voiceChat + 语音处理）结束后，复用旧引擎
+    /// 会让输入节点 outputFormat 长时间返回 0，普通拾音一直开不起来。
+    /// 拆掉旧引擎换新的，输入/输出节点都回到干净状态
+    private func rebuildAudioEngine() {
+        removeEngineRestartObserver()
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine = AVAudioEngine()
+        engineUsedVoiceProcessing = false
     }
 
     private func stopRecognition() {
