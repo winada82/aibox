@@ -436,6 +436,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
         if audioEngine.isRunning {
             audioEngine.stop()
         }
+        // 旧引擎上的 VPIO 若不解绑，系统语音处理不会释放，新引擎输入格式
+        // 仍可能是 sr=0 ch=2（build 45 现场 mic-init-fail）
+        if audioEngine.inputNode.isVoiceProcessingEnabled {
+            try? audioEngine.inputNode.setVoiceProcessingEnabled(false)
+        }
         audioEngine = AVAudioEngine()
         engineUsedVoiceProcessing = false
     }
