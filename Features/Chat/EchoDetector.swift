@@ -152,3 +152,94 @@ enum EchoDetector {
         return num / (dx * dy).squareRoot()
     }
 }
+
+
+/// 8kHz 下采样的 PCM 环形缓冲：用于波形级声学回声判定。
+/// 包络相关性分不清「真人说话叠在回声上」和「纯回声」；波形互相关能区分：
+/// 回声是播放的同一段波形，相关度高；不同说话人的声音近似不相关（≈0）。
+final class PCMRingBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var endTime: TimeInterval = 0
+    private let capacity: Int
+    private let targetRate: Double = 8000
+
+    init(capacity: Int = 16000) {
+        self.capacity = capacity
+    }
+
+    func append(buffer: AVAudioPCMBuffer) {
+        guard let ch = buffer.floatChannelData?[0] else { return }
+        let n = Int(buffer.frameLength)
+        let sr = buffer.format.sampleRate
+        guard n > 0, sr > 0 else { return }
+        let step = max(1, Int(sr / targetRate))
+        let outCount = n / step
+        guard outCount > 0 else { return }
+        var decimated = [Float](repeating: 0, count: outCount)
+        for i in 0..<outCount {
+            var sum: Float = 0
+            let base = i * step
+            for k in 0..<step { sum += ch[base + k] }
+            decimated[i] = sum / Float(step)
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        lock.lock()
+        samples.append(contentsOf: decimated)
+        if samples.count > capacity {
+            samples.removeFirst(samples.count - capacity)
+        }
+        endTime = now
+        lock.unlock()
+    }
+
+    func snapshot() -> (samples: [Float], endTime: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (samples, endTime)
+    }
+}
+
+extension EchoDetector {
+    /// 波形互相关：麦克风 PCM 与扬声器输出 PCM 的最大归一化互相关（0...1）。
+    /// 返回 ≥0.35 基本可以确定麦克风听到的是扬声器正在播的内容（回声）；
+    /// 真人说话时回声被稀释，相关度通常很低。
+    static func waveCorrelation(mic: (samples: [Float], endTime: TimeInterval),
+                                out: (samples: [Float], endTime: TimeInterval),
+                                window: TimeInterval = 0.28,
+                                maxDelay: TimeInterval = 0.35,
+                                rate: Double = 8000) -> Double {
+        let win = Int(window * rate)
+        let maxD = Int(maxDelay * rate)
+        let m = mic.samples
+        let o = out.samples
+        guard m.count > win, o.count > win + maxD else { return 0 }
+        let micStart = m.count - win
+        // 对齐：mic 最后一个采样时刻 = mic.endTime，out 最后一个采样时刻 = out.endTime
+        let base = o.count - 1 - Int((out.endTime - mic.endTime) * rate) - (m.count - 1 - micStart)
+        var best = 0.0
+        var d = 0
+        let stepD = 16   // 2ms 步进
+        while d <= maxD {
+            let oStart = base - d
+            if oStart >= 0, oStart + win <= o.count {
+                var dot = 0.0
+                var na = 0.0
+                var nb = 0.0
+                for k in 0..<win {
+                    let a = Double(m[micStart + k])
+                    let b = Double(o[oStart + k])
+                    dot += a * b
+                    na += a * a
+                    nb += b * b
+                }
+                if na > 1e-12, nb > 1e-12 {
+                    let c = dot / (na * nb).squareRoot()
+                    if c > best { best = c }
+                }
+            }
+            d += stepD
+        }
+        return best
+    }
+}
