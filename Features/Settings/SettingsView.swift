@@ -127,7 +127,7 @@ struct SettingsView: View {
                 // 切换引擎时，若当前音色不属于该引擎则自动换成默认音色
                 if newValue == "cosyvoice",
                    !CosyVoiceTTS.voiceOptions.contains(where: { $0.id == settings.settings.ttsVoice }) {
-                    settings.settings.ttsVoice = "zh_playful"
+                    settings.settings.ttsVoice = "zh_natural"
                 } else if newValue == "edge",
                           !EdgeTTS.voiceOptions.contains(where: { $0.id == settings.settings.ttsVoice }) {
                     settings.settings.ttsVoice = "zh-CN-XiaoxiaoNeural"

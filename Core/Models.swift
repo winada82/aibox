@@ -168,7 +168,7 @@ struct AppSettings: Codable {
         }
         if ttsEngine == "cosyvoice",
            !CosyVoiceTTS.voiceOptions.contains(where: { $0.id == ttsVoice }) {
-            ttsVoice = "zh_playful"
+            ttsVoice = "zh_natural"
         }
     }
 

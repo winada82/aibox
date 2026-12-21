@@ -13,12 +13,10 @@ enum CosyVoiceTTS {
 
     /// 自部署服务注册的音色（与服务端 /v1/voices 对应）
     static let voiceOptions: [VoiceOption] = [
-        VoiceOption(id: "zh_playful", name: "俏皮女声"),
-        VoiceOption(id: "zh_chatter", name: "唠嗑女声"),
-        VoiceOption(id: "zh_classic", name: "古风女声"),
-        VoiceOption(id: "zh_sweet", name: "甜美女声"),
-        VoiceOption(id: "zh_tsundere", name: "傲娇女声"),
         VoiceOption(id: "zh_natural", name: "自然女声"),
+        VoiceOption(id: "zh_gangtai", name: "港台腔"),
+        VoiceOption(id: "zh_sweet", name: "甜美女声"),
+        VoiceOption(id: "zh_classic", name: "古风女声"),
     ]
 
     enum CosyVoiceError: Error {
