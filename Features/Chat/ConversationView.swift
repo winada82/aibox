@@ -312,25 +312,21 @@ struct ConversationView: View {
                     .padding(.horizontal, 24)
             }
 
-            Toggle(isOn: $autoModeEnabled) {
-                Label("自动对话（免按键）", systemImage: "waveform.circle")
-                    .font(.footnote)
+            Button {
+                toggleAutoMode()
+            } label: {
+                Label(autoModeEnabled ? "退出自动对话" : "开启自动对话（免按键）",
+                      systemImage: autoModeEnabled ? "waveform.circle.fill" : "waveform.circle")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(autoModeEnabled ? Color.white : Color.accentColor)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(
+                        Capsule().fill(autoModeEnabled ? Color.accentColor : Color.accentColor.opacity(0.12))
+                    )
+                    .shadow(color: Color.accentColor.opacity(autoModeEnabled ? 0.35 : 0), radius: 8, y: 3)
             }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .padding(.horizontal, 28)
-            .onChange(of: autoModeEnabled) { _, on in
-                if on {
-                    startAutoListening()
-                } else {
-                    autoListenGeneration += 1
-                    if voice.isRecording { voice.stop() }
-                    if turnState == .listening {
-                        liveText = ""
-                        turnState = .ready
-                    }
-                }
-            }
+            .buttonStyle(BouncyButtonStyle(scale: 0.88))
 
             HStack(spacing: 32) {
                 if turnState == .listening && !autoModeEnabled {
@@ -418,7 +414,7 @@ struct ConversationView: View {
         case .speaking:
             return autoModeEnabled ? "朗读中… 直接说话即可打断" : "朗读中… 按住“按住说话”可打断"
         case .ready:
-            return autoModeEnabled ? "自动对话已暂停，打开开关继续" : "按住“按住说话”开始对话，松开自动发送"
+            return autoModeEnabled ? "自动对话已暂停，点「开启自动对话」继续" : "按住“按住说话”开始对话，松开自动发送"
         case .idle: return ""
         }
     }
@@ -614,6 +610,21 @@ struct ConversationView: View {
             turnState = .thinking
         } else {
             exitVoiceMode()
+        }
+    }
+
+    /// 按钮切换自动对话（免按键）模式
+    private func toggleAutoMode() {
+        autoModeEnabled.toggle()
+        if autoModeEnabled {
+            startAutoListening()
+        } else {
+            autoListenGeneration += 1
+            if voice.isRecording { voice.stop() }
+            if turnState == .listening {
+                liveText = ""
+                turnState = .ready
+            }
         }
     }
 
