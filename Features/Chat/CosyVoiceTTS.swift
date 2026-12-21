@@ -18,6 +18,7 @@ enum CosyVoiceTTS {
         VoiceOption(id: "zh_classic", name: "古风女声"),
         VoiceOption(id: "zh_sweet", name: "甜美女声"),
         VoiceOption(id: "zh_tsundere", name: "傲娇女声"),
+        VoiceOption(id: "zh_natural", name: "自然女声"),
     ]
 
     enum CosyVoiceError: Error {
