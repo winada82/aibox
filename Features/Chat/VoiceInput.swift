@@ -16,7 +16,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
     /// 麦克风 PCM（8kHz 降采样）：波形级回声判定用
     let micPCM = PCMRingBuffer()
-    var micPCMSnapshot: (samples: [Float], endTime: TimeInterval) { micPCM.snapshot() }
+    func micPCMSnapshot() -> (samples: [Float], endTime: TimeInterval) { micPCM.snapshot() }
 
     private var audioEngine = AVAudioEngine()
     /// 上一次会话是否启用过 VPIO（语音处理）。VPIO 会话结束后输入节点格式
@@ -324,13 +324,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
     }
 
     private func installInputTap() -> Bool {
-        let inputNode = audioEngine.inputNode
         // 每次都按「当前」输入格式安装；格式还没就绪时等一会（首次授权、
         // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
         // 调 installTap 触发 OC 异常闪退
         let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
         let session = AVAudioSession.sharedInstance()
-        var format = waitForRecordingFormat(inputNode, session: session, mode: mode)
+        var format = waitForRecordingFormat(audioEngine.inputNode, session: session, mode: mode)
         if format == nil, !echoCancellationActive {
             // 新引擎的输入节点可能缓存了失效格式：重建引擎再等一次（VPIO 会话不重建，
             // 以免丢掉语音处理配置）
