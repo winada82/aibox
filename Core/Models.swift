@@ -169,6 +169,10 @@ struct AppSettings: Codable {
         ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
         ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
         ttsServerURL = try container.decodeIfPresent(String.self, forKey: .ttsServerURL) ?? ""
+        // 已下线端口迁移到默认服务器（9103/9104 已停用，9102 现为 CosyVoice 300M-SFT）
+        if ttsServerURL.contains(":9103") || ttsServerURL.contains(":9104") {
+            ttsServerURL = ""
+        }
         customTTSServers = try container.decodeIfPresent([TTSServerEntry].self, forKey: .customTTSServers) ?? []
         // 已下线的引擎（qwen3 等）回退到 Edge 神经网络音色
         if ttsEngine != "edge", ttsEngine != "system", ttsEngine != "cosyvoice" {
