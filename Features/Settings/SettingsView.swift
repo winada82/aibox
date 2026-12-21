@@ -202,7 +202,7 @@ struct SettingsView: View {
                     await syncVoices()
                 }
                 if serverSelection == "__manual__" {
-                    TextField("留空则使用 https://fuxina.com:9103", text: $settings.settings.ttsServerURL)
+                    TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
@@ -219,6 +219,7 @@ struct SettingsView: View {
                             Label("编辑「\(selectedCustom.name)」", systemImage: "pencil")
                                 .font(.footnote)
                         }
+                        .buttonStyle(.borderless)
                         Spacer()
                         Button(role: .destructive) {
                             deleteCustomServer(selectedCustom)
@@ -226,6 +227,7 @@ struct SettingsView: View {
                             Label("删除", systemImage: "trash")
                                 .font(.footnote)
                         }
+                        .buttonStyle(.borderless)
                     }
                 }
                 HStack {
