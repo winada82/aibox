@@ -816,11 +816,15 @@ struct ConversationView: View {
         }
     }
 
-    /// 声学回声看门狗：每 0.3 秒比较一次麦克风包络与扬声器输出包络。
-    /// 相关度高 = 麦克风听到的跟着扬声器在播的内容走（回声）；此时识别出的
-    /// 任何文字都不当用户说话——即使识别器把回声拼成朗读原文里没有的词。
+    /// 声学回声看门狗 + VAD 打断（ChatGPT 式随时打断）：
+    /// 每 0.3 秒比较一次麦克风包络与扬声器输出包络。
+    /// 1) 相关度高 = 麦克风听到的跟着扬声器在播的内容走（回声）；
+    /// 2) 连续两次出现「人声特征」（电平 ≥0.03 且包络相关 <0.25，回声实测 ≥0.33）
+    ///    → VAD 触发，立即停止朗读并进入监听，不等识别器出字，
+    ///    用户说的话由流式识别随后补齐。
     private func startEchoCorrelationWatchdog(generation: Int) {
         Task { @MainActor in
+            var voiceTicks = 0
             while true {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 if Task.isCancelled { return }
@@ -833,9 +837,26 @@ struct ConversationView: View {
                 } else {
                     echoCorrelation = EchoDetector.correlation(mic: mic, output: out)
                 }
-                // 波形级互相关：区分「真人说话叠在回声上」和「纯回声」
                 echoWaveCorrelation = EchoDetector.waveCorrelation(
                     mic: voice.micPCMSnapshot(), out: speechPlayer.outputPCMSnapshot())
+                // VAD：人声特征 = 电平够大 + 包络不跟随播放（回声的相关度实测 ≥0.33）
+                let peak = voice.micProbe.recentPeak
+                let userVoice = peak >= 0.03 && echoCorrelation < 0.25
+                if userVoice { voiceTicks += 1 } else { voiceTicks = 0 }
+                if voiceTicks >= 2 {
+                    DiagReport.send("barge-vad-interrupt peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation))")
+                    bargePendingDelta = ""
+                    bargePendingRaw = ""
+                    bargeUserText = ""
+                    interruptedSpoken = normalizeForEchoFilter(bargeInSpokenText)
+                    didBargeInterrupt = true
+                    bargeInterruptPeak = peak
+                    bargeInSpokenText = ""
+                    lastTranscriptChange = Date()
+                    turnState = .listening
+                    speechPlayer.stop()
+                    return
+                }
             }
         }
     }
