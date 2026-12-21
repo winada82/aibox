@@ -10,6 +10,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
     @Published var errorMessage: String?
     /// 最近拾音电平（tap 线程写入）；供诊断日志捎带，判断麦克风是否真的在收声
     let micProbe = MicLevelProbe()
+    /// 麦克风包络（声学回声检测用）：与扬声器输出包络做相关性比对
+    let micEnvelope = EnvelopeRingBuffer()
+    /// 最近拾音包络快照
+    var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
 
     private let audioEngine = AVAudioEngine()
     private var tapInstalled = false
@@ -147,28 +151,46 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
         // 录音路由可能尚未就绪：刚装完 App 第一次开麦时权限刚授予、输入路由
         // 还没建立（outputFormat 返回全 0），或刚结束朗读正在切换会话。
-        // 非法格式下 installTap 会直接抛 OC 异常闪退，这里等待路由就绪再装。
-        guard let recordingFormat = waitForRecordingFormat(inputNode, session: recordSession) else {
-            errorMessage = "麦克风初始化失败，请稍后再试。"
-            return
-        }
+        // installInputTap 内部会等待路由就绪、并始终按当前格式安装，避免
+        // 用过期格式装 tap（那会直接抛 OC 异常闪退）。
         onSilenceHandler = onSilence
-        guard installInputTap(format: recordingFormat) else {
+        guard installInputTap() else {
+            DiagReport.send("mic-init-fail reason=format aec=\(echoCancellationActive)")
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
-        DiagReport.send("mic-tap sr=\(Int(recordingFormat.sampleRate)) ch=\(recordingFormat.channelCount) aec=\(echoCancellationActive)")
+        let installedFormat = inputNode.outputFormat(forBus: 0)
+        DiagReport.send("mic-tap sr=\(Int(installedFormat.sampleRate)) ch=\(installedFormat.channelCount) aec=\(echoCancellationActive)")
 
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
+            // 引擎启动偶发失败（会话刚切换/路由未就绪）：重新激活会话后重试一次
+            DiagReport.send("mic-start-fail attempt=1 err=\(error.localizedDescription)")
             if tapInstalled {
                 inputNode.removeTap(onBus: 0)
                 tapInstalled = false
             }
-            errorMessage = "录音启动失败：\(error.localizedDescription)"
-            return
+            try? recordSession.setActive(false)
+            try? recordSession.setActive(true)
+            guard installInputTap() else {
+                DiagReport.send("mic-init-fail reason=retry-format")
+                errorMessage = "麦克风初始化失败，请稍后再试。"
+                return
+            }
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                if tapInstalled {
+                    inputNode.removeTap(onBus: 0)
+                    tapInstalled = false
+                }
+                DiagReport.send("mic-start-fail attempt=2 err=\(error.localizedDescription)")
+                errorMessage = "录音启动失败：\(error.localizedDescription)"
+                return
+            }
         }
 
         recognitionTask = makeRecognitionTask(taskGen: taskGen)
@@ -263,10 +285,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
         return nil
     }
 
-    private func installInputTap(format explicitFormat: AVAudioFormat? = nil) -> Bool {
+    private func installInputTap() -> Bool {
         let inputNode = audioEngine.inputNode
-        let format = explicitFormat ?? inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        // 每次都按「当前」输入格式安装；格式还没就绪时等一会（首次授权、
+        // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
+        // 调 installTap 触发 OC 异常闪退
+        guard let format = waitForRecordingFormat(inputNode, session: AVAudioSession.sharedInstance()) else {
             // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
             return tapInstalled
         }
@@ -276,10 +300,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
         let box = requestBox
         let probe = micProbe
+        let envelope = micEnvelope
         let detector = SilenceDetector()
         let onSilence = onSilenceHandler
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             box.append(buffer)
+            envelope.append(buffer: buffer)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }

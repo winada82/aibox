@@ -137,6 +137,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
         }
     }
 
+    /// 最近实际播放出去的音频包络（声学回声检测用）
+    func outputEnvelopeFrames() -> [EnvelopeFrame] {
+        signalProbe?.envelope.snapshot() ?? []
+    }
+
     /// 引擎重启会停掉挂载的节点（openclaw 实证）：VPIO 重配置把引擎拉起来
     /// 之后需要重新 play()，否则朗读无声
     func resumeEnginePlayback() {

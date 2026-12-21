@@ -6,8 +6,11 @@ import AVFoundation
 /// 用于判定引擎路径到底有没有出声，杜绝"渲染了但静音"的盲区。
 final class SignalProbe: @unchecked Sendable {
     private(set) var hadSignal = false
+    /// 输出包络（回声检测对比用）
+    let envelope = EnvelopeRingBuffer()
 
     func feed(_ buffer: AVAudioPCMBuffer) {
+        envelope.append(buffer: buffer)
         if let ch = buffer.floatChannelData?[0] {
             let n = Int(buffer.frameLength)
             var i = 0

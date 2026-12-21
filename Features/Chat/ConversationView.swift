@@ -41,6 +41,8 @@ struct ConversationView: View {
     @State private var lastBargeTx = Date.distantPast
     @State private var bargeHadTx = false
     @State private var bargeStartedAt = Date()
+    /// 声学回声相关度（麦克风包络 vs 扬声器输出包络），≥0.55 判定为回声
+    @State private var echoCorrelation: Double = 0
     @State private var turnState: VoiceTurnState = .idle
     @State private var liveText = ""
     @State private var isHolding = false
@@ -750,6 +752,7 @@ struct ConversationView: View {
         lastBargeTx = Date()
         bargeHadTx = false
         bargeStartedAt = Date()
+        echoCorrelation = 0
         voice.start(
             onTranscript: { text in
                 lastBargeTx = Date()
@@ -774,6 +777,7 @@ struct ConversationView: View {
             DiagReport.send("barge-mic-ok attempt=\(attempt) aec=\(voice.echoCancellationActive)")
             startAutoWatchdog(generation: generation)
             startBargeStallWatchdog(generation: generation)
+            startEchoCorrelationWatchdog(generation: generation)
         } else {
             let err = voice.errorMessage ?? "unknown"
             DiagReport.send("barge-mic-fail attempt=\(attempt) err=\(err)")
@@ -785,6 +789,27 @@ struct ConversationView: View {
                 }
             } else {
                 chat.errorMessage = "朗读期间麦克风启动失败：\(err)。可点按圆圈跳过朗读。"
+            }
+        }
+    }
+
+    /// 声学回声看门狗：每 0.3 秒比较一次麦克风包络与扬声器输出包络。
+    /// 相关度高 = 麦克风听到的跟着扬声器在播的内容走（回声）；此时识别出的
+    /// 任何文字都不当用户说话——即使识别器把回声拼成朗读原文里没有的词。
+    private func startEchoCorrelationWatchdog(generation: Int) {
+        Task { @MainActor in
+            while true {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if Task.isCancelled { return }
+                guard generation == autoListenGeneration else { return }
+                guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
+                let mic = voice.micEnvelopeFrames
+                let out = speechPlayer.outputEnvelopeFrames()
+                if mic.isEmpty || out.isEmpty {
+                    echoCorrelation = 0
+                } else {
+                    echoCorrelation = EchoDetector.correlation(mic: mic, output: out)
+                }
             }
         }
     }
@@ -802,7 +827,7 @@ struct ConversationView: View {
                 guard generation == autoListenGeneration else { return }
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 guard !restarted else { return }
-                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
+                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) corr=\(String(format: "%.2f", echoCorrelation)) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
                 let sinceTx = Date().timeIntervalSince(lastBargeTx)
                 let sinceStart = Date().timeIntervalSince(bargeStartedAt)
                 let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)
@@ -855,6 +880,18 @@ struct ConversationView: View {
                 speechPlayer.stop()
                 return
             }
+            // 声学判定（优先）：麦克风信号跟着扬声器输出走 → 就是朗读回声。
+            // 识别器会把很轻的回声拼成朗读原文里没有的词（build 30 实测"的东京"），
+            // 只靠文字比对拦不住
+            if echoCorrelation >= 0.55 {
+                if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
+                    lastBargeDiag = Date()
+                    DiagReport.send("barge-echo-acoustic corr=\(String(format: "%.2f", echoCorrelation)) lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))>")
+                }
+                bargePendingDelta = ""
+                bargePendingRaw = ""
+                return
+            }
             // 累积增量文字再判定：识别器常按 1-2 字增量吐字，旧的"过短=回声"规则
             // 会把真人整句逐字吞掉（build 23 实测"今天几号"被吃光）。攒够 3 字
             // 再做三元组重合度判定——真人话与朗读原文重合度近 0，回声高度重合
@@ -873,7 +910,7 @@ struct ConversationView: View {
                 bargePendingRaw = ""
                 return
             }
-            DiagReport.send("barge-interrupt delta=<\(candidate.prefix(24))> tx=<\(raw.prefix(32))>")
+            DiagReport.send("barge-interrupt delta=<\(candidate.prefix(24))> tx=<\(raw.prefix(32))> corr=\(String(format: "%.2f", echoCorrelation))")
             // 立即停朗读并转入监听：speakingMessageID 置 nil 时 onChange 不会重启监听，
             // 当前识别会话保持不中断，用户可以继续把话说完
             bargePendingDelta = ""
