@@ -343,6 +343,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
             }
             let averageAmplitude = sum / Float(frameLength)
             probe.level = averageAmplitude
+            probe.note(averageAmplitude)
             if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
                 DispatchQueue.main.async {
                     onSilence()
@@ -494,6 +495,31 @@ final class RecognitionRequestBox: @unchecked Sendable {
 /// 已验证能编译进二进制的诊断日志里
 final class MicLevelProbe: @unchecked Sendable {
     var level: Float = 0
+    /// 最近约 0.6 秒的峰值电平（音频线程写入，主线程读取）：
+    /// 用来区分「真人在说话」和「识别器从极轻回响里编出来的文字」
+    private let lock = NSLock()
+    private var peak: Float = 0
+    private var peakAt: Date = .distantPast
+
+    func note(_ value: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if now.timeIntervalSince(peakAt) > 0.6 {
+            peak = value
+            peakAt = now
+        } else if value > peak {
+            peak = value
+            peakAt = now
+        }
+    }
+
+    var recentPeak: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        if Date().timeIntervalSince(peakAt) > 0.6 { return 0 }
+        return peak
+    }
 }
 
 /// 检测「说完话后的持续静音」：先说过话、再安静超过阈值时触发一次
