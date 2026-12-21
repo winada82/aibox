@@ -21,7 +21,6 @@ enum CosyVoiceTTS {
 
     static let serverPresets: [ServerPreset] = [
         ServerPreset(id: "main", name: "主服务器 · fuxina.com", url: defaultServerURL),
-        ServerPreset(id: "backup", name: "备用服务器 · 43.108.111.204", url: "http://43.108.111.204:9102"),
     ]
 
     static let voiceOptions: [VoiceOption] = [
