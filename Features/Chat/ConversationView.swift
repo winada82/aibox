@@ -493,28 +493,33 @@ struct ConversationView: View {
                             .background(Circle().fill(Color.primary))
                     }
                     .buttonStyle(BouncyButtonStyle(scale: 0.8))
-                } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
-                    Button {
-                        send()
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(.systemBackground))
-                            .frame(width: 32, height: 32)
-                            .background(Circle().fill(Color.primary))
-                            .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-                    }
-                    .buttonStyle(BouncyButtonStyle(scale: 0.8))
                 } else {
-                    Image(systemName: isHolding ? "waveform" : "mic.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isHolding ? Color.white : Color.primary.opacity(0.75))
-                        .frame(width: 32, height: 32)
-                        .background(Circle().fill(isHolding ? Color.accentColor : Color.primary.opacity(0.08)))
-                        .scaleEffect(isHolding ? 1.12 : 1.0)
-                        .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isHolding)
-                        .contentShape(Circle())
-                        .gesture(holdToTalkGesture)
+                    // 麦克风始终保留：挂了图片/文字时在旁边加发送按钮，
+                    // 这样带图片也能按住说话（图片 + 语音一起发）
+                    HStack(spacing: 6) {
+                        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty {
+                            Button {
+                                send()
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(.systemBackground))
+                                    .frame(width: 32, height: 32)
+                                    .background(Circle().fill(Color.primary))
+                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                            }
+                            .buttonStyle(BouncyButtonStyle(scale: 0.8))
+                        }
+                        Image(systemName: isHolding ? "waveform" : "mic.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isHolding ? Color.white : Color.primary.opacity(0.75))
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(isHolding ? Color.accentColor : Color.primary.opacity(0.08)))
+                            .scaleEffect(isHolding ? 1.12 : 1.0)
+                            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isHolding)
+                            .contentShape(Circle())
+                            .gesture(holdToTalkGesture)
+                    }
                 }
             }
         }
