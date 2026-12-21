@@ -906,7 +906,9 @@ struct ConversationView: View {
             // 2) corr 在 0.35~0.55 且电平低 (<0.02) 的灰度区也判回声
             //    （v43 实测 corr=0.46 的"过来追"漏过）
             let peak = voice.micProbe.recentPeak
-            let acousticEcho = echoCorrelation >= 0.55
+            // 电平足够大（≥0.035）时认为有人在说话：真人声音叠在回声上，包络相关性
+            // 仍可能很高（v44 实测 peak=0.048 时 corr=0.91），此时不能再单凭相关性判回声
+            let acousticEcho = echoCorrelation >= 0.55 && peak < 0.035
             let quietHallucination = peak < 0.005
             let weakCorrQuiet = echoCorrelation >= 0.35 && peak < 0.02
             if acousticEcho || quietHallucination || weakCorrQuiet {
