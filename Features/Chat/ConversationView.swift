@@ -33,6 +33,8 @@ struct ConversationView: View {
     @State private var bargeUserText = ""
     @State private var lastBargeNorm = ""
     @State private var lastBargeRaw = ""
+    @State private var bargePendingDelta = ""
+    @State private var bargePendingRaw = ""
     @State private var lastBargeDiag = Date.distantPast
     @State private var interruptedSpoken = ""
     @State private var didBargeInterrupt = false
@@ -747,6 +749,8 @@ struct ConversationView: View {
                 guard turnState == .speaking, generation == autoListenGeneration else { return }
                 lastBargeNorm = ""
                 lastBargeRaw = ""
+                bargePendingDelta = ""
+                bargePendingRaw = ""
                 lastBargeTx = Date()
                 voice.restartRecognitionTask()
             },
@@ -792,6 +796,8 @@ struct ConversationView: View {
                 DiagReport.send("barge-stall-restart lvl=\(voice.micProbe.level) hadTx=\(bargeHadTx) silence=\(Int(sinceTx))s")
                 lastBargeNorm = ""
                 lastBargeRaw = ""
+                bargePendingDelta = ""
+                bargePendingRaw = ""
                 lastBargeTx = Date()
                 voice.restartRecognitionTask()
                 return
@@ -819,21 +825,46 @@ struct ConversationView: View {
         lastBargeRaw = raw
 
         if turnState == .speaking {
-            // 朗读中：过滤掉朗读回声，只有真实人声才打断
-            let echo = isEchoDelta(normDelta, spoken: spoken)
-            if echo {
+            // 单字打断词（停/别/等/住）：立即判定，不被"攒够 3 字"挡下
+            if normDelta.count == 1, ["停", "别", "等", "住"].contains(normDelta), !spoken.contains(normDelta) {
+                DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
+                bargePendingDelta = ""
+                bargePendingRaw = ""
+                turnState = .listening
+                bargeUserText = rawDelta
+                liveText = bargeUserText
+                interruptedSpoken = spoken
+                didBargeInterrupt = true
+                bargeInSpokenText = ""
+                lastTranscriptChange = Date()
+                speechPlayer.stop()
+                return
+            }
+            // 累积增量文字再判定：识别器常按 1-2 字增量吐字，旧的"过短=回声"规则
+            // 会把真人整句逐字吞掉（build 23 实测"今天几号"被吃光）。攒够 3 字
+            // 再做三元组重合度判定——真人话与朗读原文重合度近 0，回声高度重合
+            bargePendingDelta += normDelta
+            bargePendingRaw += rawDelta
+            guard bargePendingDelta.count >= 3 else { return }
+            let candidate = bargePendingDelta
+            let rawCandidate = bargePendingRaw
+            if isEchoDelta(candidate, spoken: spoken) {
                 // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))> tx=<\(raw.prefix(24))>")
+                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(candidate.prefix(16))> tx=<\(raw.prefix(24))>")
                 }
+                bargePendingDelta = ""
+                bargePendingRaw = ""
                 return
             }
-            DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
+            DiagReport.send("barge-interrupt delta=<\(candidate.prefix(24))> tx=<\(raw.prefix(32))>")
             // 立即停朗读并转入监听：speakingMessageID 置 nil 时 onChange 不会重启监听，
             // 当前识别会话保持不中断，用户可以继续把话说完
+            bargePendingDelta = ""
+            bargePendingRaw = ""
             turnState = .listening
-            bargeUserText = rawDelta
+            bargeUserText = rawCandidate
             liveText = bargeUserText
             interruptedSpoken = spoken
             didBargeInterrupt = true
@@ -862,23 +893,16 @@ struct ConversationView: View {
         String(text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    /// 判断新增的识别文字是否为朗读回声：落在朗读文本内 / 重合度过高 / 过短不可靠 → 回声
+    /// 判断增量识别文字是否为朗读回声：落在朗读文本内 / 三元组重合度过高 → 回声。
+    /// 调用方已把增量累积到 ≥3 字（单字打断词除外）——build 23 实测 AEC 生效后
+    /// 识别器仍按 1-2 字增量吐字，旧"过短=回声"规则会把真人整句逐字吞掉
     private func isEchoDelta(_ delta: String, spoken: String) -> Bool {
         guard !delta.isEmpty else { return true }
         guard !spoken.isEmpty else { return false }
         if spoken.contains(delta) { return true }
-        if delta.count == 1 {
-            // 朗读中的单字：只认常见打断字，避免环境噪音误触发
-            return !["停", "别", "等", "住"].contains(delta)
-        }
-        if delta.count == 2 {
-            // 两个字无法做重合度分析，按回声处理
-            return true
-        }
-        // 阈值 0.5 → 0.3：真机实测走样回声的三元组重合度约 0.43，0.5 拦不住；
-        // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤。
-        //（build 16 的字级重合规则已移除：长朗读文本覆盖大量常用字，
-        //  会把真人声音也一并误杀——真机实测导致"朗读中无法拾音"）
+        guard delta.count >= 3 else { return true }
+        // 阈值 0.3：真机实测走样回声的三元组重合度约 0.43；
+        // 真实人话与朗读文本重合度通常接近 0，0.3 不会误伤
         return gramOverlap(delta, spoken) >= 0.3
     }
 
@@ -913,6 +937,8 @@ struct ConversationView: View {
                 didBargeInterrupt = false
                 lastBargeNorm = ""
                 lastBargeRaw = ""
+                bargePendingDelta = ""
+                bargePendingRaw = ""
                 if autoModeEnabled {
                     DiagReport.send("barge-begin chars=\(cleaned.count)")
                     startBargeInListening()
