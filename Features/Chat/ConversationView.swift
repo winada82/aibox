@@ -843,7 +843,7 @@ struct ConversationView: View {
                 guard generation == autoListenGeneration else { return }
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 guard !restarted else { return }
-                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) corr=\(String(format: "%.2f", echoCorrelation)) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
+                DiagReport.send("barge-tick lvl=\(voice.micProbe.level) peak=\(String(format: "%.4f", voice.micProbe.recentPeak)) corr=\(String(format: "%.2f", echoCorrelation)) hadTx=\(bargeHadTx) tx=\(Int(Date().timeIntervalSince(lastBargeTx)))s ago")
                 let sinceTx = Date().timeIntervalSince(lastBargeTx)
                 let sinceStart = Date().timeIntervalSince(bargeStartedAt)
                 let stalled = (bargeHadTx && sinceTx >= 12.0) || (!bargeHadTx && sinceStart >= 20.0)
@@ -882,7 +882,8 @@ struct ConversationView: View {
 
         if turnState == .speaking {
             // 单字打断词（停/别/等/住）：立即判定，不被"攒够 3 字"挡下
-            if normDelta.count == 1, ["停", "别", "等", "住"].contains(normDelta), !spoken.contains(normDelta) {
+            if normDelta.count == 1, ["停", "别", "等", "住"].contains(normDelta),
+               !spoken.contains(normDelta), voice.micProbe.recentPeak >= 0.005 {
                 DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
                 bargePendingDelta = ""
                 bargePendingRaw = ""
@@ -898,11 +899,20 @@ struct ConversationView: View {
             }
             // 声学判定（优先）：麦克风信号跟着扬声器输出走 → 就是朗读回声。
             // 识别器会把很轻的回声拼成朗读原文里没有的词（build 30 实测"的东京"），
-            // 只靠文字比对拦不住
-            if echoCorrelation >= 0.55 {
+            // 只靠文字比对拦不住。
+            // build 43 现场补充两道门槛：
+            // 1) 播放句间有 1~3 秒空档（TTS 慢时），空档里 corr=0，但上一句的回声
+            //    仍会被识别成文字——所以「峰值电平极低 (<0.005)」直接判回声幻觉；
+            // 2) corr 在 0.35~0.55 且电平低 (<0.02) 的灰度区也判回声
+            //    （v43 实测 corr=0.46 的"过来追"漏过）
+            let peak = voice.micProbe.recentPeak
+            let acousticEcho = echoCorrelation >= 0.55
+            let quietHallucination = peak < 0.005
+            let weakCorrQuiet = echoCorrelation >= 0.35 && peak < 0.02
+            if acousticEcho || quietHallucination || weakCorrQuiet {
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo-acoustic corr=\(String(format: "%.2f", echoCorrelation)) lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))>")
+                    DiagReport.send("barge-echo-acoustic corr=\(String(format: "%.2f", echoCorrelation)) peak=\(String(format: "%.4f", peak)) lvl=\(voice.micProbe.level) delta=<\(normDelta.prefix(16))>")
                 }
                 bargePendingDelta = ""
                 bargePendingRaw = ""
