@@ -166,8 +166,8 @@ struct AppSettings: Codable {
            !EdgeTTS.voiceOptions.contains(where: { $0.id == ttsVoice }) {
             ttsVoice = "zh-CN-XiaoxiaoNeural"
         }
-        if ttsEngine == "cosyvoice",
-           !CosyVoiceTTS.voiceOptions.contains(where: { $0.id == ttsVoice }) {
+        // 服务端音色可动态增加，这里不做重置（空值时才回退默认音色）
+        if ttsEngine == "cosyvoice", ttsVoice.isEmpty {
             ttsVoice = "zh_natural"
         }
     }

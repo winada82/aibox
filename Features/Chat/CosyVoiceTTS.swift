@@ -25,6 +25,62 @@ enum CosyVoiceTTS {
         case noAudio
     }
 
+    /// 服务端模型信息（/v1/model）
+    struct ModelInfo: Decodable {
+        let model: String?
+        let voices: Int?
+        let ready: Bool?
+    }
+
+    /// 拉取服务端音色列表（/v1/voices）：
+    /// 服务端新增音色（如换模型、加重音色）后，App 打开设置自动同步，无需升级安装包
+    static func fetchVoices(serverURL: String) async throws -> [VoiceOption] {
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let target = base.isEmpty ? defaultServerURL : base
+        guard let url = URL(string: target + "/v1/voices") else {
+            throw CosyVoiceError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw CosyVoiceError.noAudio
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw CosyVoiceError.badResponse(http.statusCode)
+        }
+        struct Payload: Decodable {
+            struct Item: Decodable {
+                let id: String
+                let name: String
+            }
+            let data: [Item]
+        }
+        let payload = try JSONDecoder().decode(Payload.self, from: data)
+        let list = payload.data.map { VoiceOption(id: $0.id, name: $0.name) }
+        guard !list.isEmpty else { throw CosyVoiceError.noAudio }
+        return list
+    }
+
+    /// 拉取服务端模型信息（/v1/model）
+    static func fetchModelInfo(serverURL: String) async throws -> ModelInfo {
+        let base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let target = base.isEmpty ? defaultServerURL : base
+        guard let url = URL(string: target + "/v1/model") else {
+            throw CosyVoiceError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw CosyVoiceError.badResponse(0)
+        }
+        return try JSONDecoder().decode(ModelInfo.self, from: data)
+    }
+
     /// 合成语音，返回 WAV 数据
     /// - Parameter onTask: 回调底层 URLSessionTask，供调用方取消（取消后服务端
     ///   会在句子边界提前停止，释放合成队列）

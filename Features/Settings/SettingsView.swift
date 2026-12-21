@@ -8,6 +8,11 @@ struct SettingsView: View {
     @State private var editingProvider: ProviderProfile?
     @State private var editingTemplate: PromptTemplate?
     @State private var showingTemplateAdd = false
+    @State private var serverVoices: [CosyVoiceTTS.VoiceOption] = []
+    @State private var voicesSyncing = false
+    @State private var voiceStatus: String? = nil
+    @State private var modelInfo: CosyVoiceTTS.ModelInfo? = nil
+    @State private var voiceSyncToken = 0
 
     var body: some View {
         Form {
@@ -154,14 +159,50 @@ struct SettingsView: View {
                     .disableAutocorrection(true)
                     .onChange(of: settings.settings.ttsServerURL) { _, _ in
                         settings.persist()
+                        voiceSyncToken += 1
                     }
+                    .task(id: voiceSyncToken) {
+                        // 防抖：地址连续输入时只在停下后请求一次；进入设置页也会自动同步一次
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        guard !Task.isCancelled else { return }
+                        await syncVoices()
+                    }
+                HStack {
+                    Label("服务端音色", systemImage: "waveform")
+                    Spacer()
+                    if voicesSyncing {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                    } else {
+                        Button {
+                            voiceSyncToken += 1
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Color.accentColor.opacity(0.12)))
+                        }
+                        .buttonStyle(BouncyButtonStyle(scale: 0.8))
+                    }
+                }
                 Picker("音色", selection: $settings.settings.ttsVoice) {
-                    ForEach(CosyVoiceTTS.voiceOptions) { option in
+                    ForEach(cosyVoices) { option in
                         Text(option.name).tag(option.id)
                     }
                 }
                 .onChange(of: settings.settings.ttsVoice) { _, _ in
                     settings.persist()
+                }
+                if let status = voiceStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let info = modelInfo, let model = info.model {
+                    Text("服务端模型：\(model) · 音色 \(info.voices ?? 0) 个")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Button {
                     if speech.speakingMessageID == "tts-preview" {
@@ -217,6 +258,33 @@ struct SettingsView: View {
                     .background(Capsule().fill(Color.primary.opacity(0.07)))
             }
             .buttonStyle(BouncyButtonStyle(scale: 0.9))
+        }
+    }
+
+    /// 服务端音色列表：拉取失败时回退到内置列表，保证离线也能选音色
+    private var cosyVoices: [CosyVoiceTTS.VoiceOption] {
+        serverVoices.isEmpty ? CosyVoiceTTS.voiceOptions : serverVoices
+    }
+
+    /// 同步服务端音色与模型信息（服务端新增音色后无需升级 App）
+    @MainActor
+    private func syncVoices() async {
+        voicesSyncing = true
+        defer { voicesSyncing = false }
+        let url = settings.settings.ttsServerURL
+        do {
+            let list = try await CosyVoiceTTS.fetchVoices(serverURL: url)
+            serverVoices = list
+            voiceStatus = "已从服务端同步 \(list.count) 个音色"
+            // 当前选中的音色若已被服务端下线，自动切到第一个
+            if !list.contains(where: { $0.id == settings.settings.ttsVoice }),
+               let first = list.first {
+                settings.settings.ttsVoice = first.id
+                settings.persist()
+            }
+            modelInfo = try? await CosyVoiceTTS.fetchModelInfo(serverURL: url)
+        } catch {
+            voiceStatus = "同步失败（\(error.localizedDescription)），当前使用内置音色列表"
         }
     }
 
