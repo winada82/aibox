@@ -385,6 +385,7 @@ final class SpeechPlayer: NSObject, ObservableObject {
         audioEngine = nil
         signalProbe = nil
         usingSharedEngine = false
+        sharedEngine = nil
         scheduledItems.removeAll()
         scheduledUnplayed = 0
         bufferedSeconds = 0
