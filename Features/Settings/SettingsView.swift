@@ -183,7 +183,7 @@ struct SettingsView: View {
                     await syncVoices()
                 }
                 if serverSelection == "__manual__" {
-                    TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
+                    TextField("留空则使用 https://fuxina.com:9103", text: $settings.settings.ttsServerURL)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
