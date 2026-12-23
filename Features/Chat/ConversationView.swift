@@ -732,12 +732,13 @@ struct ConversationView: View {
             startAutoListening(delay: 0.3)
             return
         }
-        // 双保险：打断后发送前，若文字与朗读内容三元组重合度过高，判定为残留回声，丢弃不发。
-        //（build 16 的字级判据已放弃：长朗读的原文覆盖大部分常用字，会误丢真人说的话）
-        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4,
-           bargeInterruptPeak < 0.03 {
-            if looksLikeEcho(text, spoken: interruptedSpoken) {
-                DiagReport.send("barge-discard text=<\(text.prefix(30))>")
+        // 发送前最后一道回声闸：AI 原文复读即使电平高、相关性因句间空档掉到 0，
+        // 也不能发给模型。v49 现场两次把"哈喽看起来今天…"、"的按你告诉我的日期"
+        // 这类朗读回声发了出去，根因就是旧逻辑要求 peak < 0.03 才做文字过滤。
+        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
+            let echoScore = spokenEchoScore(text, spoken: interruptedSpoken)
+            if echoScore >= 0.6 {
+                DiagReport.send("barge-discard-final score=\(String(format: "%.2f", echoScore)) text=<\(text.prefix(30))>")
                 didBargeInterrupt = false
                 interruptedSpoken = ""
                 liveText = ""
@@ -842,6 +843,16 @@ struct ConversationView: View {
                 // VAD：人声特征 = 电平够大 + 包络不跟随播放（回声的相关度实测 ≥0.33）
                 let peak = voice.micProbe.recentPeak
                 let userVoice = peak >= 0.03 && echoCorrelation < 0.25
+                // 句间空档/残响会让 corr 短暂掉到 0，单靠电平会误停朗读。
+                // 若当前已识别文字主要是 AI 刚朗读的原文，先不触发 VAD 打断。
+                let recentBargeText = (bargeUserText + bargePendingRaw)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if userVoice, !recentBargeText.isEmpty,
+                   spokenEchoScore(recentBargeText, spoken: bargeInSpokenText) >= 0.6 {
+                    DiagReport.send("barge-vad-blocked-echo peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation)) text=<\(recentBargeText.prefix(24))>")
+                    voiceTicks = 0
+                    continue
+                }
                 if userVoice { voiceTicks += 1 } else { voiceTicks = 0 }
                 if voiceTicks >= 2 {
                     DiagReport.send("barge-vad-interrupt peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation))")
@@ -965,15 +976,14 @@ struct ConversationView: View {
             guard bargePendingDelta.count >= 3 else { return }
             let candidate = bargePendingDelta
             let rawCandidate = bargePendingRaw
-            // 声学证据像真人（包络相关 <0.25 且音量够大）时跳过文字重合度过滤，
-            // 避免真人说的词和朗读原文相同被吞（v45 现场"北京的"被 cov=1.0 吞掉）；
-            // 包络相关 ≥0.25 时仍要跑文字过滤（回声文字多为朗读取词）
-            let userVoiceLike = echoCorrelation < 0.25 && peak >= 0.03
-            if !userVoiceLike, looksLikeEcho(candidate, spoken: spoken) {
-                // 节流上报：服务器上可看到麦克风是否在收声、回声识别成什么样
+            // 文字回声判定优先于声学判据。v49 现场：句间空档/残响会让
+            // echoCorrelation 掉到 0.16、peak 仍 >=0.03，旧 userVoiceLike 规则
+            // 会跳过文字过滤，把朗读原文复读当成用户插话。
+            let echoScore = spokenEchoScore(candidate, spoken: spoken)
+            if echoScore >= 0.6 {
                 if Date().timeIntervalSince(lastBargeDiag) >= 1.0 {
                     lastBargeDiag = Date()
-                    DiagReport.send("barge-echo lvl=\(voice.micProbe.level) delta=<\(candidate.prefix(16))> tx=<\(raw.prefix(24))> cov=\(bigramCoverage(candidate, spoken)) lcs=\(longestCommonSubstring(candidate, spoken))")
+                    DiagReport.send("barge-echo-text score=\(String(format: "%.2f", echoScore)) lvl=\(voice.micProbe.level) peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation)) delta=<\(candidate.prefix(16))> tx=<\(raw.prefix(24))>")
                 }
                 bargePendingDelta = ""
                 bargePendingRaw = ""
@@ -1037,6 +1047,22 @@ struct ConversationView: View {
         let lcs = longestCommonSubstring(delta, ref)
         if lcs >= 3, Double(lcs) / Double(delta.count) >= 0.5 { return true }
         return false
+    }
+
+    /// 返回识别文字主要是 AI 朗读回声的置信度（0...1）。
+    /// 与 looksLikeEcho 的布尔判据不同，这里供最终发送和 VAD 打断使用：
+    /// 句间空档会让包络相关性短暂归零，残响电平也可能很高，单靠声学证据
+    /// 无法区分"真人复读了 AI 的话"和"麦克风拾到 AI 回声"。
+    private func spokenEchoScore(_ text: String, spoken: String) -> Double {
+        let delta = normalizeForEchoFilter(text)
+        let ref = normalizeForEchoFilter(spoken)
+        guard !delta.isEmpty, !ref.isEmpty else { return 0 }
+        if delta.count >= 3, ref.contains(delta) { return 1 }
+        guard delta.count >= 3 else { return 0 }
+        let gram = gramOverlap(delta, ref)
+        let bigram = bigramCoverage(delta, ref)
+        let lcs = Double(longestCommonSubstring(delta, ref)) / Double(delta.count)
+        return max(gram, bigram, lcs)
     }
 
     /// 二字覆盖率：a 的每个 2 字片段出现在 b 中的比例
