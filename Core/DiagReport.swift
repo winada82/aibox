@@ -12,7 +12,8 @@ enum DiagReport {
         // 跟着当前朗读音色服务器地址走（9102 已下线，默认 9103；选 9104 时上报到 9104）
         Task { @MainActor in
             let base = CosyVoiceTTS.normalizeServerURL(SettingsStore.shared.settings.ttsServerURL)
-            guard let url = URL(string: base + "/diag") else { return }
+            guard !base.isEmpty, let url = URL(string: base + "/diag"),
+                  url.scheme != nil, url.host != nil else { return }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("text/plain", forHTTPHeaderField: "Content-Type")

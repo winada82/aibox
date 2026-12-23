@@ -202,7 +202,7 @@ struct SettingsView: View {
                     await syncVoices()
                 }
                 if serverSelection == "__manual__" {
-                    TextField("留空则使用 https://fuxina.com:9102", text: $settings.settings.ttsServerURL)
+                    TextField("输入 TTS 服务地址（如 https://你的服务器:端口）", text: $settings.settings.ttsServerURL)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
