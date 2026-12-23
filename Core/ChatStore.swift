@@ -10,6 +10,8 @@ final class ChatStore: ObservableObject {
 
     private var streamTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    /// 流式轮次计数：停止后立刻再发时，旧 Task 的收尾不会清掉新 Task 的状态
+    private var streamGeneration = 0
 
     var isStreaming: Bool { streamingConversationID != nil }
 
@@ -18,14 +20,6 @@ final class ChatStore: ObservableObject {
             .appendingPathComponent("AiBox", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("chats.json")
-    }
-
-    private var imagesDirectory: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("AiBox", isDirectory: true)
-            .appendingPathComponent("images", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
     }
 
     @discardableResult
@@ -59,10 +53,14 @@ final class ChatStore: ObservableObject {
     }
 
     init() {
+        let hadFile = FileManager.default.fileExists(atPath: storeURL.path)
         loadConversations()
         if conversations.isEmpty {
             conversations = [Conversation.fresh()]
-            saveNow()
+            // 文件存在但解码失败时不写回，避免覆盖刚备份的损坏文件
+            if !hadFile {
+                saveNow()
+            }
         }
     }
 
@@ -70,8 +68,15 @@ final class ChatStore: ObservableObject {
 
     private func loadConversations() {
         guard let data = try? Data(contentsOf: storeURL) else { return }
-        if let decoded = try? JSONDecoder().decode([Conversation].self, from: data) {
-            conversations = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        do {
+            conversations = try JSONDecoder().decode([Conversation].self, from: data)
+                .sorted { $0.updatedAt > $1.updatedAt }
+        } catch {
+            // 文件损坏：先备份再提示，绝不让 saveNow 覆盖掉全部历史
+            let backup = storeURL.deletingLastPathComponent()
+                .appendingPathComponent("chats.corrupt.\(Int(Date().timeIntervalSince1970)).json")
+            try? data.write(to: backup, options: .atomic)
+            errorMessage = "历史会话读取失败，已备份为 \(backup.lastPathComponent)。"
         }
     }
 
@@ -101,6 +106,9 @@ final class ChatStore: ObservableObject {
     }
 
     func deleteConversation(_ id: String) {
+        if let conv = conversations.first(where: { $0.id == id }) {
+            for msg in conv.messages { removeAttachmentFiles(msg.attachments) }
+        }
         conversations.removeAll { $0.id == id }
         if conversations.isEmpty {
             conversations = [Conversation.fresh()]
@@ -117,6 +125,7 @@ final class ChatStore: ObservableObject {
 
     func clearMessages(_ id: String) {
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return }
+        for msg in conversations[idx].messages { removeAttachmentFiles(msg.attachments) }
         conversations[idx].messages = []
         conversations[idx].title = "新对话"
         conversations[idx].updatedAt = Date()
@@ -124,7 +133,9 @@ final class ChatStore: ObservableObject {
     }
 
     func deleteMessage(_ messageID: String, in conversationID: String) {
-        guard let cIdx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard let cIdx = conversations.firstIndex(where: { $0.id == conversationID }),
+              let msg = conversations[cIdx].messages.first(where: { $0.id == messageID }) else { return }
+        removeAttachmentFiles(msg.attachments)
         conversations[cIdx].messages.removeAll { $0.id == messageID }
         conversations[cIdx].updatedAt = Date()
         scheduleSave()
@@ -134,15 +145,45 @@ final class ChatStore: ObservableObject {
         conversations.first { $0.id == id }
     }
 
+    /// 删除消息/会话时同步删除磁盘上的图片文件，避免孤儿文件堆积
+    private func removeAttachmentFiles(_ attachments: [ChatAttachment]) {
+        for a in attachments {
+            try? FileManager.default.removeItem(at: a.fileURL)
+            Self.attachmentDataCache.withLock { Self.attachmentDataCacheStore.removeValue(forKey: a.fileName) }
+        }
+    }
+
+    /// 图片内容缓存（文件名 → 数据）：同一会话重复发送不再反复读盘 + base64 编码
+    private static var attachmentDataCache = NSLock()
+    private static var attachmentDataCacheStore: [String: Data] = [:]
+
+    private func cachedAttachmentData(_ attachment: ChatAttachment) -> Data? {
+        Self.attachmentDataCache.lock()
+        let cached = Self.attachmentDataCacheStore[attachment.fileName]
+        Self.attachmentDataCache.unlock()
+        if let cached { return cached }
+        guard let data = try? Data(contentsOf: attachment.fileURL) else { return nil }
+        Self.attachmentDataCache.lock()
+        Self.attachmentDataCacheStore[attachment.fileName] = data
+        Self.attachmentDataCache.unlock()
+        return data
+    }
+
     // MARK: - 发送与流式生成
 
-    func send(text: String, attachments: [ChatAttachment], in conversationID: String) {
+    /// 返回是否受理；被拒时已设置 errorMessage，调用方据此保留草稿/附件
+    @discardableResult
+    func send(text: String, attachments: [ChatAttachment], in conversationID: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty, !isStreaming else { return }
-        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+        guard !isStreaming else {
+            errorMessage = "另一个会话正在生成中，请等待完成或先停止。"
+            return false
+        }
+        guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else { return false }
         guard let provider = SettingsStore.shared.settings.activeProvider else {
             errorMessage = "还没有配置服务商，请先到「设置」添加一个。"
-            return
+            return false
         }
         let apiKey = SettingsStore.shared.apiKey(for: provider)
 
@@ -161,6 +202,7 @@ final class ChatStore: ObservableObject {
 
         startStream(conversationID: conversationID, assistantID: assistantID, provider: provider, apiKey: apiKey,
                     autoTitle: needsAutoTitle, provisionalTitle: provisionalTitle, userText: trimmed)
+        return true
     }
 
     private func startStream(conversationID: String, assistantID: String, provider: ProviderProfile, apiKey: String,
@@ -169,6 +211,8 @@ final class ChatStore: ObservableObject {
         let payload = buildPayload(provider: provider, conversation: conv)
 
         streamTask?.cancel()
+        streamGeneration += 1
+        let generation = streamGeneration
         streamingConversationID = conversationID
 
         streamTask = Task { [weak self] in
@@ -210,6 +254,8 @@ final class ChatStore: ObservableObject {
                     }
                 }
             }
+            // 已被新轮次取代（停止后立刻再发）：旧 Task 不再收尾
+            guard generation == self.streamGeneration else { return }
             self.finishStreaming(conversationID)
             self.scheduleSave()
             if autoTitle, !accumulated.isEmpty {
@@ -226,10 +272,11 @@ final class ChatStore: ObservableObject {
         if let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
             conversations[idx].updatedAt = Date()
         }
-        streamTask = nil
+        // 不在此清 streamTask：旧 Task 收尾时新轮次可能已经开始
     }
 
     func stopStreaming() {
+        streamGeneration += 1
         streamTask?.cancel()
         streamTask = nil
         streamingConversationID = nil
@@ -265,9 +312,25 @@ final class ChatStore: ObservableObject {
         if !effectiveSystem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(ChatPayload.Message(role: "system", content: effectiveSystem))
         }
-        for message in conversation.messages where !message.isError && (!message.content.isEmpty || !message.attachments.isEmpty) {
-            messages.append(ChatPayload.Message(role: message.role.rawValue, content: contentFor(message)))
+        // 历史图片上限：只带最近 6 张图，更早的图片降级为文字占位，防止请求体持续膨胀
+        let maxImages = 6
+        var remainingImages = maxImages
+        var payloadMessages: [ChatPayload.Message] = []
+        for message in conversation.messages.reversed()
+        where !message.isError && (!message.content.isEmpty || !message.attachments.isEmpty) {
+            var msg = message
+            if !msg.attachments.isEmpty {
+                let keep = Array(msg.attachments.prefix(remainingImages))
+                remainingImages -= keep.count
+                let dropped = msg.attachments.count - keep.count
+                msg.attachments = keep
+                if dropped > 0 {
+                    msg.content += "\n（另有 \(dropped) 张历史图片因数量上限未发送）"
+                }
+            }
+            payloadMessages.insert(ChatPayload.Message(role: msg.role.rawValue, content: contentFor(msg)), at: 0)
         }
+        messages.append(contentsOf: payloadMessages)
         let model = conversation.modelOverride?.isEmpty == false ? conversation.modelOverride! : provider.model
         return ChatPayload(
             model: model,
@@ -283,7 +346,7 @@ final class ChatStore: ObservableObject {
             parts.append(["type": "text", "text": message.content])
         }
         for attachment in message.attachments {
-            if let data = try? Data(contentsOf: attachment.fileURL) {
+            if let data = cachedAttachmentData(attachment) {
                let base64 = data.base64EncodedString(options: [])
                 let mime = attachment.mimeType.isEmpty ? "image/jpeg" : attachment.mimeType
                 parts.append([

@@ -89,13 +89,15 @@ final class SpeechPlayer: NSObject, ObservableObject {
         if engine == "edge" {
             let generation = playbackGeneration
             speakingMessageID = messageID
-            Task { [weak self] in
+            // 存入 ttsTask：stop() 可以取消合成中的网络请求
+            ttsTask = Task { [weak self] in
                 do {
                     let data = try await EdgeTTS.synthesize(text: cleaned, voice: voice)
                     guard let self, self.playbackGeneration == generation else { return }
                     self.playAudioData(data, messageID: messageID, fallbackText: cleaned)
                 } catch {
                     guard let self, self.playbackGeneration == generation else { return }
+                    if Task.isCancelled { return }
                     self.speakWithSystem(cleaned, messageID: messageID)
                 }
             }

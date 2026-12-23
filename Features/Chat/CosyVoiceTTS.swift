@@ -117,7 +117,7 @@ enum CosyVoiceTTS {
                            model: String = "cosyvoice2",
                            onTask: ((URLSessionTask) -> Void)? = nil) async throws -> Data {
         let base = normalizeServerURL(serverURL)
-        guard let url = URL(string: base + "/v1/audio/speech") else {
+        guard let url = URL(string: base + "/v1/audio/speech"), url.host != nil else {
             throw CosyVoiceError.badURL
         }
         var request = URLRequest(url: url)
@@ -165,7 +165,7 @@ enum CosyVoiceTTS {
                                  model: String = "cosyvoice2",
                                  onChunk: @escaping (Data) -> Void) async throws {
         let base = normalizeServerURL(serverURL)
-        guard let url = URL(string: base + "/v1/audio/speech/stream") else {
+        guard let url = URL(string: base + "/v1/audio/speech/stream"), url.host != nil else {
             throw CosyVoiceError.badURL
         }
         var request = URLRequest(url: url)
@@ -240,6 +240,16 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
+        // 服务端最后一行可能不带换行符：结束前冲刷残留 buffer，否则丢最后一句音频
+        if !buffer.isEmpty {
+            let line = buffer
+            buffer.removeAll()
+            if let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+               let b64 = obj["wav"] as? String,
+               let wav = Data(base64Encoded: b64), wav.count > 44 {
+                onChunk?(wav)
+            }
+        }
         onFinish?(error)
     }
 }

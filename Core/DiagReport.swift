@@ -8,8 +8,28 @@ enum DiagReport {
         (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
     }
 
-    static func send(_ text: String) {
-        // 跟着当前朗读音色服务器地址走（9102 已下线，默认 9103；选 9104 时上报到 9104）
+    /// 高频诊断前缀：同类 5 秒最多上报 1 条（barge-tick 每 2 秒一条，不再刷屏）；
+    /// 其余关键事件（打断/合成/错误）不受限制
+    private static let throttledPrefixes = ["barge-tick", "barge-user", "barge-echo-", "barge-vad-"]
+    private static var lastSent: [String: Date] = [:]
+    private static let throttleLock = NSLock()
+
+    static func send(_ text: String, force: Bool = false) {
+        if !force {
+            let throttled = throttledPrefixes.contains { text.hasPrefix($0) }
+            if throttled {
+                let key = String(text.prefix(16))
+                let now = Date()
+                throttleLock.lock()
+                if let last = lastSent[key], now.timeIntervalSince(last) < 5 {
+                    throttleLock.unlock()
+                    return
+                }
+                lastSent[key] = now
+                throttleLock.unlock()
+            }
+        }
+        // 跟着当前朗读音色服务器地址走（用户在设置里配置的自部署 TTS 服务）
         Task { @MainActor in
             let base = CosyVoiceTTS.normalizeServerURL(SettingsStore.shared.settings.ttsServerURL)
             guard !base.isEmpty, let url = URL(string: base + "/diag"),

@@ -39,6 +39,7 @@ enum EdgeTTS {
         guard !cleaned.isEmpty else { return Data() }
         var result = Data()
         for segment in splitSegments(cleaned) {
+            try Task.checkCancellation()
             result.append(try await synthesizeSegment(segment, voice: voice, rate: rate))
         }
         return result
@@ -153,7 +154,19 @@ enum EdgeTTS {
         let session = URLSession(configuration: .ephemeral)
         let socket = session.webSocketTask(with: request)
         socket.resume()
+        // Task 取消时同步断开 WebSocket，停止合成与下载
+        final class SocketBox: @unchecked Sendable { var socket: URLSessionWebSocketTask? }
+        let box = SocketBox()
+        box.socket = socket
+        return try await withTaskCancellationHandler {
+        try await runSegment(socket: socket, session: session, text: text, rate: rate)
+        } onCancel: {
+            box.socket?.cancel(with: .goingAway, reason: nil)
+        }
+    }
 
+    private static func runSegment(socket: URLSessionWebSocketTask, session: URLSession,
+                                   text: String, rate: String) async throws -> Data {
         do {
             let configMessage = "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n" +
                 "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
@@ -172,6 +185,7 @@ enum EdgeTTS {
             let doubleCRLF = Data("\r\n\r\n".utf8)
 
             while true {
+                try Task.checkCancellation()
                 let message = try await receiveWithTimeout(socket)
                 switch message {
                 case .string(let payload):

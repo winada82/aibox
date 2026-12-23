@@ -578,9 +578,11 @@ struct ConversationView: View {
     private func send() {
         let text = draft
         let attachments = pendingAttachments
-        chat.send(text: text, attachments: attachments, in: conversationID)
-        draft = ""
-        pendingAttachments = []
+        // 被拒（如另一会话生成中）时保留草稿与附件，不丢用户输入
+        if chat.send(text: text, attachments: attachments, in: conversationID) {
+            draft = ""
+            pendingAttachments = []
+        }
     }
 
     private func insertTemplate(_ template: PromptTemplate) {
@@ -612,13 +614,17 @@ struct ConversationView: View {
             exitVoiceMode()
             return
         }
-        chat.send(text: text, attachments: attachments, in: conversationID)
-        draft = ""
-        pendingAttachments = []
-        if chat.isStreaming {
-            turnState = .thinking
+        if chat.send(text: text, attachments: attachments, in: conversationID) {
+            draft = ""
+            pendingAttachments = []
+            if chat.isStreaming {
+                turnState = .thinking
+            } else {
+                exitVoiceMode()
+            }
         } else {
-            exitVoiceMode()
+            // 被拒（errorMessage 已由 ChatStore 设置）：回到待命，附件保留
+            turnState = .ready
         }
     }
 
@@ -710,7 +716,10 @@ struct ConversationView: View {
                 guard generation == autoListenGeneration else { return }
                 guard voiceMode, autoModeEnabled else { return }
                 // 朗读打断监听阶段 turnState 仍为 .speaking：不退出，等打断完成
-                guard turnState == .listening else { continue }
+                guard turnState == .listening else {
+                    if Task.isCancelled { return }
+                    continue
+                }
                 let text = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
                 if Date().timeIntervalSince(lastTranscriptChange) >= 2.0 {
@@ -735,7 +744,10 @@ struct ConversationView: View {
         // 发送前最后一道回声闸：AI 原文复读即使电平高、相关性因句间空档掉到 0，
         // 也不能发给模型。v49 现场两次把"哈喽看起来今天…"、"的按你告诉我的日期"
         // 这类朗读回声发了出去，根因就是旧逻辑要求 peak < 0.03 才做文字过滤。
-        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 4 {
+        // 门槛从 4 字降到 2 字：2-3 字回声（如朗读里的"好的"）也会漏网。
+        // 短文本的判定依赖"完全落在朗读原文里"（覆盖率 1.0），真人短句
+        // 只要不与原文重合就不会被误杀
+        if didBargeInterrupt, !interruptedSpoken.isEmpty, text.count >= 2 {
             let echoScore = spokenEchoScore(text, spoken: interruptedSpoken)
             if echoScore >= 0.6 {
                 DiagReport.send("barge-discard-final score=\(String(format: "%.2f", echoScore)) text=<\(text.prefix(30))>")
@@ -750,13 +762,17 @@ struct ConversationView: View {
         interruptedSpoken = ""
         DiagReport.send("auto-send text=<\(text.prefix(30))>")
         let attachments = pendingAttachments
-        chat.send(text: text, attachments: attachments, in: conversationID)
-        draft = ""
-        pendingAttachments = []
-        liveText = ""
-        if chat.isStreaming {
-            turnState = .thinking
+        if chat.send(text: text, attachments: attachments, in: conversationID) {
+            draft = ""
+            pendingAttachments = []
+            liveText = ""
+            if chat.isStreaming {
+                turnState = .thinking
+            } else {
+                startAutoListening()
+            }
         } else {
+            // 被拒（errorMessage 已由 ChatStore 设置）：附件保留，继续听下一句
             startAutoListening()
         }
     }
@@ -929,11 +945,29 @@ struct ConversationView: View {
         // 识别结果是累积的：先算出相对上一次的新增部分
         var normDelta = norm
         var rawDelta = raw
-        if !lastBargeNorm.isEmpty, norm.hasPrefix(lastBargeNorm) {
-            normDelta = String(norm.dropFirst(lastBargeNorm.count))
+        if !lastBargeNorm.isEmpty {
+            if norm.hasPrefix(lastBargeNorm) {
+                normDelta = String(norm.dropFirst(lastBargeNorm.count))
+            } else if lastBargeNorm.hasPrefix(norm) {
+                // 识别器回退了文本：忽略这次输出，避免重复累积
+                normDelta = ""
+            } else {
+                // 识别器修正了前缀（如"今天"→"金天"）：重置 pending，用全量替换，
+                // 否则旧逻辑把全量当增量追加，回声分数被重复文字污染
+                bargePendingDelta = ""
+                bargePendingRaw = ""
+                normDelta = norm
+            }
         }
-        if !lastBargeRaw.isEmpty, raw.hasPrefix(lastBargeRaw) {
-            rawDelta = String(raw.dropFirst(lastBargeRaw.count))
+        if !lastBargeRaw.isEmpty {
+            if raw.hasPrefix(lastBargeRaw) {
+                rawDelta = String(raw.dropFirst(lastBargeRaw.count))
+            } else if lastBargeRaw.hasPrefix(raw) {
+                rawDelta = ""
+            } else {
+                bargePendingRaw = ""
+                rawDelta = raw
+            }
         }
         lastBargeNorm = norm
         lastBargeRaw = raw
@@ -1229,14 +1263,15 @@ struct ConversationView: View {
                 return
             }
 
-            chat.send(text: text, attachments: attachments, in: conversationID)
-            draft = ""
-            pendingAttachments = []
-            liveText = ""
-            // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
-            if chat.isStreaming {
-                voiceMode = true
-                turnState = .thinking
+            if chat.send(text: text, attachments: attachments, in: conversationID) {
+                draft = ""
+                pendingAttachments = []
+                liveText = ""
+                // 进入回合制：思考 → 外放自动朗读 → 读完自动继续听
+                if chat.isStreaming {
+                    voiceMode = true
+                    turnState = .thinking
+                }
             }
         }
     }

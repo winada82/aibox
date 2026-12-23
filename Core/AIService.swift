@@ -71,15 +71,27 @@ enum AIService {
                         }
                         throw AIServiceError.http(http.statusCode, errorMessage(from: bodyText))
                     }
+                    var yieldedContent = false
+                    var sawReasoning = false
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        // whitespacesAndNewlines：兼容 \r\n 行尾，避免 [DONE] 判断失败
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard trimmed.hasPrefix("data:") else { continue }
-                        let json = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        let json = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
                         if json == "[DONE]" { break }
-                        if let delta = extractDelta(from: json), !delta.isEmpty {
-                            continuation.yield(delta)
+                        if let part = extractDelta(from: json) {
+                            if !part.content.isEmpty {
+                                yieldedContent = true
+                                continuation.yield(part.content)
+                            } else if !part.reasoning.isEmpty {
+                                sawReasoning = true
+                            }
                         }
+                    }
+                    // 推理模型只输出 reasoning_content 时给提示，而不是误报「空回复」
+                    if !yieldedContent && sawReasoning {
+                        continuation.yield("\n（该模型只返回了推理内容，没有正文回复；可在「模型」中选择非推理模型）")
                     }
                     continuation.finish()
                 } catch is CancellationError {
@@ -214,16 +226,19 @@ enum AIService {
         return Array(Set(names)).sorted()
     }
 
-    private static func extractDelta(from json: String) -> String? {
+    private static func extractDelta(from json: String) -> (content: String, reasoning: String)? {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]],
               let first = choices.first,
-              let delta = first["delta"] as? [String: Any],
-              let content = delta["content"] as? String else {
+              let delta = first["delta"] as? [String: Any] else {
             return nil
         }
-        return content
+        let content = delta["content"] as? String ?? ""
+        // 推理模型（R1 等）把思考过程放在 reasoning_content
+        let reasoning = delta["reasoning_content"] as? String ?? ""
+        guard !content.isEmpty || !reasoning.isEmpty else { return nil }
+        return (content, reasoning)
     }
 
     private static func errorMessage(from body: String) -> String {

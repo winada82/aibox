@@ -49,7 +49,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         role = try container.decode(MessageRole.self, forKey: .role)
         content = try container.decode(String.self, forKey: .content)
         attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
@@ -66,6 +66,22 @@ struct Conversation: Identifiable, Codable, Hashable {
     var createdAt: Date = Date()
     var modelOverride: String? = nil
     var updatedAt: Date = Date()
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, messages, systemPrompt, createdAt, modelOverride, updatedAt
+    }
+
+    /// 容错解码：缺字段用默认值补齐，避免一条旧数据缺字段导致整个历史文件解不出来
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        modelOverride = try c.decodeIfPresent(String.self, forKey: .modelOverride)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
 
     static func fresh() -> Conversation {
         Conversation()
@@ -134,9 +150,11 @@ struct AppSettings: Codable {
     var ttsServerURL: String = ""
     /// 用户手动添加的朗读音色服务器列表
     var customTTSServers: [TTSServerEntry] = []
+    /// 数据结构版本：一次性迁移用版本门槛，避免每次 decode 重复执行
+    var schemaVersion: Int = 2
 
     private enum CodingKeys: String, CodingKey {
-        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL, customTTSServers
+        case providers, activeProviderID, temperature, globalSystemPrompt, promptTemplates, ttsEngine, ttsVoice, ttsServerURL, customTTSServers, schemaVersion
     }
 
     init(providers: [ProviderProfile],
@@ -169,10 +187,12 @@ struct AppSettings: Codable {
         ttsEngine = try container.decodeIfPresent(String.self, forKey: .ttsEngine) ?? "edge"
         ttsVoice = try container.decodeIfPresent(String.self, forKey: .ttsVoice) ?? "zh-CN-XiaoxiaoNeural"
         ttsServerURL = try container.decodeIfPresent(String.self, forKey: .ttsServerURL) ?? ""
-        // 已下线端口迁移到默认服务器（9103/9104 已停用，9102 现为 CosyVoice 300M-SFT）
-        if ttsServerURL.contains(":9103") || ttsServerURL.contains(":9104") {
+        schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        // 已下线端口迁移（9103/9104 已停用）：只在旧版本数据上执行一次
+        if schemaVersion < 2, ttsServerURL.contains(":9103") || ttsServerURL.contains(":9104") {
             ttsServerURL = ""
         }
+        schemaVersion = max(schemaVersion, 2)
         customTTSServers = try container.decodeIfPresent([TTSServerEntry].self, forKey: .customTTSServers) ?? []
         // 已下线的引擎（qwen3 等）回退到 Edge 神经网络音色
         if ttsEngine != "edge", ttsEngine != "system", ttsEngine != "cosyvoice" {
