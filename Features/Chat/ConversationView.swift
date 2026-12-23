@@ -823,6 +823,29 @@ struct ConversationView: View {
     /// 2) 连续两次出现「人声特征」（电平 ≥0.03 且包络相关 <0.25，回声实测 ≥0.33）
     ///    → VAD 触发，立即停止朗读并进入监听，不等识别器出字，
     ///    用户说的话由流式识别随后补齐。
+    /// 统一打断入口（任务书 §6）：声学 VAD / 单字打断词 / 累积文字三个检测源
+    /// 都收敛到这里。幂等：只有 turnState == .speaking 且 generation 匹配才生效，
+    /// 重复触发不会执行多次 stop；停朗读时保留共享音频引擎与当前识别会话，
+    /// 用户已说出的文字（userText）原样保留，不会丢失开头。
+    @discardableResult
+    private func performBargeIn(reason: String, spoken: String, userText: String,
+                                peak: Float, generation: Int) -> Bool {
+        guard generation == autoListenGeneration, turnState == .speaking else { return false }
+        bargePendingDelta = ""
+        bargePendingRaw = ""
+        bargeUserText = userText
+        liveText = userText
+        interruptedSpoken = spoken
+        didBargeInterrupt = true
+        bargeInterruptPeak = peak
+        bargeInSpokenText = ""
+        lastTranscriptChange = Date()
+        turnState = .listening
+        DiagReport.send("barge-in reason=\(reason) peak=\(String(format: "%.4f", peak)) text=<\(userText.prefix(24))>")
+        speechPlayer.stop()
+        return true
+    }
+
     private func startEchoCorrelationWatchdog(generation: Int) {
         Task { @MainActor in
             var voiceTicks = 0
@@ -856,16 +879,9 @@ struct ConversationView: View {
                 if userVoice { voiceTicks += 1 } else { voiceTicks = 0 }
                 if voiceTicks >= 2 {
                     DiagReport.send("barge-vad-interrupt peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation))")
-                    bargePendingDelta = ""
-                    bargePendingRaw = ""
-                    bargeUserText = ""
-                    interruptedSpoken = normalizeForEchoFilter(bargeInSpokenText)
-                    didBargeInterrupt = true
-                    bargeInterruptPeak = peak
-                    bargeInSpokenText = ""
-                    lastTranscriptChange = Date()
-                    turnState = .listening
-                    speechPlayer.stop()
+                    performBargeIn(reason: "acousticVAD",
+                                   spoken: normalizeForEchoFilter(bargeInSpokenText),
+                                   userText: "", peak: peak, generation: generation)
                     return
                 }
             }
@@ -927,17 +943,9 @@ struct ConversationView: View {
             if normDelta.count == 1, ["停", "别", "等", "住"].contains(normDelta),
                !spoken.contains(normDelta), voice.micProbe.recentPeak >= 0.005 {
                 DiagReport.send("barge-interrupt delta=<\(normDelta.prefix(24))> tx=<\(raw.prefix(32))>")
-                bargePendingDelta = ""
-                bargePendingRaw = ""
-                bargeInterruptPeak = voice.micProbe.recentPeak
-                turnState = .listening
-                bargeUserText = rawDelta
-                liveText = bargeUserText
-                interruptedSpoken = spoken
-                didBargeInterrupt = true
-                bargeInSpokenText = ""
-                lastTranscriptChange = Date()
-                speechPlayer.stop()
+                performBargeIn(reason: "transcriptShortWord", spoken: spoken,
+                               userText: rawDelta, peak: voice.micProbe.recentPeak,
+                               generation: generation)
                 return
             }
             // 声学判定（优先）：麦克风信号跟着扬声器输出走 → 就是朗读回声。
@@ -992,17 +1000,8 @@ struct ConversationView: View {
             DiagReport.send("barge-interrupt delta=<\(candidate.prefix(24))> tx=<\(raw.prefix(32))> corr=\(String(format: "%.2f", echoCorrelation))")
             // 立即停朗读并转入监听：speakingMessageID 置 nil 时 onChange 不会重启监听，
             // 当前识别会话保持不中断，用户可以继续把话说完
-            bargePendingDelta = ""
-            bargePendingRaw = ""
-            bargeInterruptPeak = peak
-            turnState = .listening
-            bargeUserText = rawCandidate
-            liveText = bargeUserText
-            interruptedSpoken = spoken
-            didBargeInterrupt = true
-            bargeInSpokenText = ""
-            lastTranscriptChange = Date()
-            speechPlayer.stop()
+            performBargeIn(reason: "transcript", spoken: spoken,
+                           userText: rawCandidate, peak: peak, generation: generation)
             return
         }
 

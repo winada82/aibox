@@ -5,7 +5,13 @@ import AVFoundation
 /// AVAudioEngine「已渲染」不等于「有声音」：探针挂在混音器输出上直接测幅度，
 /// 用于判定引擎路径到底有没有出声，杜绝"渲染了但静音"的盲区。
 final class SignalProbe: @unchecked Sendable {
-    private(set) var hadSignal = false
+    /// 音频线程写、主线程读：加锁保护（任务书 §10）
+    private let lock = NSLock()
+    private var _hadSignal = false
+    var hadSignal: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _hadSignal
+    }
     /// 输出包络（回声检测对比用）
     let envelope = EnvelopeRingBuffer()
     /// 输出 PCM（8kHz 降采样）：波形级回声判定用
@@ -20,7 +26,7 @@ final class SignalProbe: @unchecked Sendable {
             while i < n {
                 let v = ch[i]
                 if v > 0.001 || v < -0.001 {
-                    hadSignal = true
+                    lock.lock(); _hadSignal = true; lock.unlock()
                     return
                 }
                 i += 1
@@ -33,7 +39,7 @@ final class SignalProbe: @unchecked Sendable {
             while i < n {
                 let v = Int(ch[i])
                 if v > 30 || v < -30 {
-                    hadSignal = true
+                    lock.lock(); _hadSignal = true; lock.unlock()
                     return
                 }
                 i += 1

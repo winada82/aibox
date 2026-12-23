@@ -1,6 +1,16 @@
 import Foundation
 import AVFoundation
 
+/// TTS 流式有序事件：块按服务端顺序到达，流结束/失败事件一定排在全部音频块之后。
+/// 旧实现每块音频各自包一层非结构化 Task { @MainActor } 入队，"流已结束"的
+/// continuation 可能抢在最后一块入队之前执行，丢掉最后一句（任务书 §8.1）。
+/// 用无界缓冲 AsyncStream 桥接：yield 严格保序，消费端在 MainActor 串行处理。
+private enum TTSStreamEvent {
+    case chunk(Data)
+    case finished
+    case failed(String)
+}
+
 /// 回复朗读：支持三种引擎——微软 Edge 神经网络音色（免费）、
 /// 自部署 CosyVoice2 服务（音质接近豆包）、系统语音（离线）；
 /// 音频统一走外放（扬声器）。
@@ -45,6 +55,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
     /// 作为回声消除参考信号，朗读必须经它渲染
     private var sharedEngine: AVAudioEngine?
     private var usingSharedEngine = false
+    /// 共享引擎启动失败重试计数（AEC 会话不静默降级，先重试一次）
+    private var engineStartAttempts = 0
+    /// 流式朗读的原文与消息 ID：共享引擎彻底起不来时转系统语音用
+    private var streamFallbackText = ""
+    private var streamFallbackMessageID = ""
 
     private override init() {
         super.init()
@@ -93,6 +108,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             speakingMessageID = messageID
             streamActive = true
             streamGotAudio = false
+            engineStartAttempts = 0
+            streamFallbackText = cleaned
+            streamFallbackMessageID = messageID
             pendingChunks.removeAll()
             diagChunks = 0
             diagSeconds = 0
@@ -100,35 +118,42 @@ final class SpeechPlayer: NSObject, ObservableObject {
             lastDiag = "开始朗读：\(engine) 音色\(cosyVoice) 服务\(serverURL)"
             DiagReport.send("tts-start engine=\(engine) voice=\(cosyVoice) chars=\(cleaned.count)")
             ttsTask = Task { [weak self] in
+                guard let self else { return }
+                let (events, cont) = AsyncStream<TTSStreamEvent>.makeStream(bufferingPolicy: .unbounded)
                 do {
-                    let chunkHandler: (Data) -> Void = { [weak self] data in
-                        Task { @MainActor in
-                            self?.enqueueChunk(data, generation: generation)
-                        }
-                    }
                     try await CosyVoiceTTS.synthesizeStream(
                         text: cleaned, serverURL: serverURL, voice: cosyVoice,
-                        onChunk: chunkHandler)
-                    guard let self, self.playbackGeneration == generation else { return }
-                    self.streamActive = false
-                    if self.diagAnyAudio {
-                        DiagReport.send("tts-stream-done chunks=\(self.diagChunks)")
-                        self.checkStreamFinish()
-                    } else {
-                        // HTTP 成功但一块音频都没收到：回退系统语音并上报
-                        DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
-                        self.speakWithSystem(cleaned, messageID: messageID)
-                    }
+                        onChunk: { data in cont.yield(.chunk(data)) })
+                    cont.yield(.finished)
                 } catch {
-                    guard let self, self.playbackGeneration == generation else { return }
-                    self.streamActive = false
-                    if Task.isCancelled { return }
-                    if self.streamGotAudio {
-                        self.checkStreamFinish()  // 已播出一部分后中断：就此停止
-                    } else {
-                        DiagReport.send("tts-error \(error.localizedDescription)")
-                        self.lastDiag = "朗读失败：\(error.localizedDescription)"
-                        self.speakWithSystem(cleaned, messageID: messageID)
+                    cont.yield(.failed(error.localizedDescription))
+                }
+                cont.finish()
+                for await event in events {
+                    guard self.playbackGeneration == generation else { break }
+                    switch event {
+                    case .chunk(let data):
+                        self.enqueueChunk(data, generation: generation)
+                    case .finished:
+                        self.streamActive = false
+                        if self.diagAnyAudio {
+                            DiagReport.send("tts-stream-done chunks=\(self.diagChunks)")
+                            self.checkStreamFinish()
+                        } else {
+                            // HTTP 成功但一块音频都没收到：回退系统语音并上报
+                            DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
+                            self.speakWithSystem(cleaned, messageID: messageID)
+                        }
+                    case .failed(let message):
+                        self.streamActive = false
+                        if Task.isCancelled { return }
+                        if self.streamGotAudio {
+                            self.checkStreamFinish()  // 已播出一部分后中断：就此停止
+                        } else {
+                            DiagReport.send("tts-error \(message)")
+                            self.lastDiag = "朗读失败：\(message)"
+                            self.speakWithSystem(cleaned, messageID: messageID)
+                        }
                     }
                 }
             }
@@ -210,7 +235,26 @@ final class SpeechPlayer: NSObject, ObservableObject {
             bufferedSeconds += Double(buf.frameLength) / buf.format.sampleRate
             if audioEngine == nil && bufferedSeconds >= startThresholdSeconds {
                 if !startStreamEngine() {
-                    // 引擎启动失败：全部退回逐块 AVAudioPlayer 播放
+                    if sharedEngine != nil {
+                        // AEC 会话（自动对话/朗读打断）：禁止静默退回逐块 AVAudioPlayer——
+                        // 那会绕开共享 VPIO 引擎，系统失去播放参考，回声消除失效
+                        // （任务书 §8.5）。先重试一次，仍失败则显式报错转系统语音
+                        if engineStartAttempts < 1 {
+                            engineStartAttempts += 1
+                            DiagReport.send("tts-engine-retry shared=1 attempt=\(engineStartAttempts)")
+                            return
+                        }
+                        DiagReport.send("tts-engine-fail shared=1 giveup")
+                        lastDiag = "朗读失败：回声消除音频引擎无法启动，已切换系统语音"
+                        pendingBuffers.removeAll()
+                        bufferedSeconds = 0
+                        streamActive = false
+                        if !streamFallbackMessageID.isEmpty {
+                            speakWithSystem(streamFallbackText, messageID: streamFallbackMessageID)
+                        }
+                        return
+                    }
+                    // 普通手动朗读：保留原有逐块 AVAudioPlayer 兜底
                     for item in pendingBuffers { pendingChunks.append(item.data) }
                     pendingBuffers.removeAll()
                     bufferedSeconds = 0
@@ -362,6 +406,16 @@ final class SpeechPlayer: NSObject, ObservableObject {
         guard !streamActive else { return }
         // 流已结束但引擎从未启动（音频太短未达阈值）：冲刷为逐块播放
         if audioEngine == nil && playerNode == nil && !pendingBuffers.isEmpty {
+            if sharedEngine != nil {
+                // AEC 会话：缓冲音频不得从逐块播放后门溜走（同样绕开 VPIO）
+                DiagReport.send("tts-engine-fail shared=1 flush-blocked")
+                pendingBuffers.removeAll()
+                bufferedSeconds = 0
+                if !streamFallbackMessageID.isEmpty {
+                    speakWithSystem(streamFallbackText, messageID: streamFallbackMessageID)
+                }
+                return
+            }
             for item in pendingBuffers { pendingChunks.append(item.data) }
             pendingBuffers.removeAll()
             bufferedSeconds = 0

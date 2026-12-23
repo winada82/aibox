@@ -46,6 +46,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
     private let requestBox = RecognitionRequestBox()
     /// VPIO 的 I/O 重配置可能让引擎自行停止，需要监听并拉起
     private var engineRestartObserver: NSObjectProtocol?
+    /// 系统音频事件观察者（任务书 §12）：电话/Siri 中断、耳机插拔等路由变化、
+    /// 媒体服务重置。缺了这些恢复逻辑，事件之后麦克风会静默失效
+    private var sessionInterruptionObserver: NSObjectProtocol?
+    private var sessionRouteObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
 
     /// 申请麦克风与语音识别权限
     func requestPermission() async -> Bool {
@@ -226,6 +231,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
 
         recognitionTask = makeRecognitionTask(taskGen: taskGen)
+        installSessionEventObservers()
         isRecording = true
     }
 
@@ -323,6 +329,76 @@ final class VoiceInputManager: NSObject, ObservableObject {
         return nil
     }
 
+    /// 异步等待录音路由就绪：不阻塞主线程（任务书 §9）。
+    /// 恢复路径（中断/路由/引擎重启）专用；start() 首次开麦仍用同步版本
+    private func waitForRecordingFormatAsync(_ inputNode: AVAudioInputNode,
+                                             session: AVAudioSession,
+                                             mode: AVAudioSession.Mode) async -> AVAudioFormat? {
+        for attempt in 0..<10 {
+            let format = inputNode.outputFormat(forBus: 0)
+            if format.sampleRate > 0, format.channelCount > 0 {
+                return format
+            }
+            if attempt == 1 || attempt == 5 {
+                try? session.setActive(false)
+                try? session.setCategory(.playAndRecord, mode: mode,
+                                         options: [.defaultToSpeaker, .allowBluetooth])
+                try? session.setActive(true)
+                try? session.overrideOutputAudioPort(.speaker)
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        return nil
+    }
+
+    /// installInputTap 的异步版本：装 tap 的部分与同步版一致，仅等待方式不同
+    private func installInputTapAsync() async -> Bool {
+        let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
+        let session = AVAudioSession.sharedInstance()
+        var format = await waitForRecordingFormatAsync(audioEngine.inputNode, session: session, mode: mode)
+        if format == nil, !echoCancellationActive {
+            DiagReport.send("mic-rebuild-retry-async mode=\(mode.rawValue)")
+            rebuildAudioEngine()
+            format = await waitForRecordingFormatAsync(audioEngine.inputNode, session: session, mode: mode)
+        }
+        guard let format else {
+            return tapInstalled
+        }
+        let inputNode = audioEngine.inputNode
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        let box = requestBox
+        let probe = micProbe
+        let envelope = micEnvelope
+        let pcm = micPCM
+        let detector = SilenceDetector()
+        let onSilence = onSilenceHandler
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            box.append(buffer)
+            envelope.append(buffer: buffer)
+            pcm.append(buffer: buffer)
+            guard let channelData = buffer.floatChannelData?[0] else { return }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { return }
+            var sum: Float = 0
+            for index in 0..<frameLength {
+                sum += abs(channelData[index])
+            }
+            let averageAmplitude = sum / Float(frameLength)
+            probe.level = averageAmplitude
+            probe.note(averageAmplitude)
+            if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
+                DispatchQueue.main.async {
+                    onSilence()
+                }
+            }
+        }
+        tapInstalled = true
+        return true
+    }
+
     private func installInputTap() -> Bool {
         // 每次都按「当前」输入格式安装；格式还没就绪时等一会（首次授权、
         // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
@@ -379,6 +455,123 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// VPIO 开启后系统会在引擎启动后不久重配置 I/O 单元：输入节点输出格式
     /// 改变，引擎也可能自行停止。配置变化时：1) 按新格式重装 tap（否则 tap
     /// 按旧格式解读音频，得到近静音乱码）；2) 引擎停了就拉起来
+    /// 系统音频事件：中断（电话/Siri）、路由变化（蓝牙耳机/扬声器）、媒体服务重置
+    private func installSessionEventObservers() {
+        removeSessionEventObservers()
+        let center = NotificationCenter.default
+        sessionInterruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                guard let self, self.isRecording, !self.stoppedIntentionally else { return }
+                let raw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+                guard let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .began {
+                    DiagReport.send("audio-interruption began")
+                } else {
+                    DiagReport.send("audio-interruption ended")
+                    self.recoverAudioSession()
+                }
+            }
+        }
+        sessionRouteObserver = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                guard let self, self.isRecording, !self.stoppedIntentionally else { return }
+                let raw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
+                guard let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                      [ .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange ].contains(reason) else { return }
+                DiagReport.send("audio-route-changed reason=\(raw)")
+                await self.reinstallInputTapAsync()
+            }
+        }
+        mediaResetObserver = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isRecording, !self.stoppedIntentionally else { return }
+                DiagReport.send("media-services-reset")
+                self.rebuildAudioEngine()
+                if self.echoCancellationActive {
+                    // 引擎重建丢了 VPIO 配置：重新开启语音处理
+                    try? self.audioEngine.inputNode.setVoiceProcessingEnabled(true)
+                    self.echoCancellationActive = self.audioEngine.inputNode.isVoiceProcessingEnabled
+                }
+                await self.reinstallInputTapAsync()
+                if !self.audioEngine.isRunning {
+                    self.audioEngine.prepare()
+                    do {
+                        try self.audioEngine.start()
+                        self.onEngineRestarted?()
+                    } catch {
+                        self.errorMessage = "录音引擎恢复失败：\(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeSessionEventObservers() {
+        for observer in [sessionInterruptionObserver, sessionRouteObserver, mediaResetObserver] {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+        sessionInterruptionObserver = nil
+        sessionRouteObserver = nil
+        mediaResetObserver = nil
+    }
+
+    /// 中断结束后的会话恢复：按当前模式（VPIO 会话 = voiceChat）重设类别并激活
+    private func recoverAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        if echoCancellationActive {
+            try? session.setCategory(.playAndRecord, mode: .voiceChat,
+                                     options: [.defaultToSpeaker, .allowBluetooth])
+            try? session.setPreferredSampleRate(48000)
+            try? session.setPreferredIOBufferDuration(0.02)
+        } else {
+            try? session.setCategory(.playAndRecord, mode: .default,
+                                     options: [.defaultToSpeaker, .allowBluetooth, .duckOthers])
+        }
+        try? session.setActive(true)
+        try? session.overrideOutputAudioPort(.speaker)
+        Task { @MainActor in await self.reinstallInputTapAsync() }
+        let fmt = audioEngine.inputNode.outputFormat(forBus: 0)
+        DiagReport.send("audio-session-recovered mode=\(session.mode.rawValue) sr=\(Int(fmt.sampleRate)) running=\(audioEngine.isRunning)")
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+                onEngineRestarted?()
+            } catch {
+                errorMessage = "音频中断后恢复失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 路由变化后按新格式重装 tap 并保证引擎在跑
+    private func reinstallInputTapAsync() async {
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        guard await installInputTapAsync() else {
+            errorMessage = "音频路由变化后麦克风重连失败，请重试"
+            return
+        }
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+                onEngineRestarted?()
+            } catch {
+                errorMessage = "录音引擎重启失败：\(error.localizedDescription)"
+            }
+        }
+        let fmt = audioEngine.inputNode.outputFormat(forBus: 0)
+        DiagReport.send("mic-tap-reinstalled sr=\(Int(fmt.sampleRate)) ch=\(fmt.channelCount) aec=\(echoCancellationActive)")
+    }
+
     private func installEngineRestartObserver() {
         removeEngineRestartObserver()
         engineRestartObserver = NotificationCenter.default.addObserver(
@@ -389,17 +582,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 guard self.tapInstalled else { return }
-                self.installInputTap()
-                let fmt = self.audioEngine.inputNode.outputFormat(forBus: 0)
-                DiagReport.send("vp-reconfig sr=\(Int(fmt.sampleRate)) ch=\(fmt.channelCount) running=\(self.audioEngine.isRunning)")
-                guard !self.audioEngine.isRunning else { return }
-                self.audioEngine.prepare()
-                do {
-                    try self.audioEngine.start()
-                    self.onEngineRestarted?()
-                } catch {
-                    self.errorMessage = "录音引擎重启失败：\(error.localizedDescription)"
-                }
+                // reinstallInputTapAsync 内部：按新格式重装 tap + 引擎停了就拉起
+                await self.reinstallInputTapAsync()
             }
         }
     }
@@ -413,6 +597,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
 
     /// 停止录音
     func stop() {
+        removeSessionEventObservers()
         stopRecognition()
         isRecording = false
         errorMessage = nil
@@ -440,6 +625,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
         }
         finalContinuation = nil
         let text = finalText
+        removeSessionEventObservers()
         stopRecognition()
         isRecording = false
         errorMessage = nil
