@@ -91,9 +91,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
     func start(onTranscript: @escaping (String) -> Void,
                onSilence: (() -> Void)? = nil,
                onTaskFinished: ((String) -> Void)? = nil,
-               echoCancellation: Bool = false) {
+               echoCancellation: Bool = false) async {
         errorMessage = nil
         stopRecognition()
+        // P1-2（任务书）：先使旧会话状态失效——stopRecognition 不清 isRecording，
+        // 旧录音残留 true 时新启动失败会留下假状态
+        isRecording = false
         stoppedIntentionally = false
         taskGeneration += 1
         let taskGen = taskGeneration
@@ -190,9 +193,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
         // installInputTap 内部会等待路由就绪、并始终按当前格式安装，避免
         // 用过期格式装 tap（那会直接抛 OC 异常闪退）。
         onSilenceHandler = onSilence
-        guard installInputTap() else {
+        guard await installInputTapAsync() else {
             let bad = inputNode.outputFormat(forBus: 0)
             DiagReport.send("mic-init-fail reason=format sr=\(Int(bad.sampleRate)) ch=\(bad.channelCount) mode=\(recordSession.mode.rawValue) aec=\(echoCancellationActive)")
+            // P1-2：失败路径清理已创建的识别请求，避免残留引用
+            requestBox.setRequest(nil)
+            recognitionRequest = nil
             errorMessage = "麦克风初始化失败，请稍后再试。"
             return
         }
@@ -211,8 +217,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
             }
             try? recordSession.setActive(false)
             try? recordSession.setActive(true)
-            guard installInputTap() else {
+            guard await installInputTapAsync() else {
                 DiagReport.send("mic-init-fail reason=retry-format")
+                requestBox.setRequest(nil)
+                recognitionRequest = nil
                 errorMessage = "麦克风初始化失败，请稍后再试。"
                 return
             }
@@ -225,6 +233,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
                     tapInstalled = false
                 }
                 DiagReport.send("mic-start-fail attempt=2 err=\(error.localizedDescription)")
+                requestBox.setRequest(nil)
+                recognitionRequest = nil
                 errorMessage = "录音启动失败：\(error.localizedDescription)"
                 return
             }
@@ -297,44 +307,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
         return audioEngine
     }
 
-    /// 安装/重装输入 tap：一律按输入节点「当前」输出格式安装。
-    /// VPIO 开启后系统会重配置 I/O 单元，输入节点输出格式随之改变
-    /// （采样率/通道数/布局都可能变）；按旧格式装的 tap 会用过期布局解读
-    /// 新音频——到达识别器的是近静音乱码，人声完全听不到（build 21 实测
-    /// 电平掉到 2e-6）。配置变化后必须用本方法重装
-    @discardableResult
-    /// 等待录音路由就绪：首次安装后第一次开麦时，权限刚授予、输入路由还没
-    /// 建立，outputFormat 会短暂返回 0 采样率。这里反复等待并重新配置会话，
-    /// 最多约 1.2 秒；超时才提示"麦克风初始化失败"。
-    /// mode 传当前应有的会话模式（VPIO 打断会话是 .voiceChat，普通拾音是 .default）。
-    private func waitForRecordingFormat(_ inputNode: AVAudioInputNode,
-                                         session: AVAudioSession,
-                                         mode: AVAudioSession.Mode) -> AVAudioFormat? {
-        for attempt in 0..<10 {
-            let format = inputNode.outputFormat(forBus: 0)
-            if format.sampleRate > 0, format.channelCount > 0 {
-                return format
-            }
-            if attempt == 1 || attempt == 5 {
-                // 路由卡住时停激活→按目标模式重设类别→再激活，逼系统重建输入链路，
-                // 同时用 overrideOutputAudioPort(.speaker) 保证外放而不是听筒
-                try? session.setActive(false)
-                try? session.setCategory(.playAndRecord, mode: mode,
-                                         options: [.defaultToSpeaker, .allowBluetooth])
-                try? session.setActive(true)
-                try? session.overrideOutputAudioPort(.speaker)
-            }
-            Thread.sleep(forTimeInterval: 0.12)
-        }
-        return nil
-    }
-
-    /// 异步等待录音路由就绪：不阻塞主线程（任务书 §9）。
-    /// 恢复路径（中断/路由/引擎重启）专用；start() 首次开麦仍用同步版本
+    /// 异步等待录音路由就绪：不阻塞主线程（任务书 P1-1）。
+    /// start() 首次开麦与恢复路径（中断/路由/引擎重启）共用；Task.sleep 可被取消
     private func waitForRecordingFormatAsync(_ inputNode: AVAudioInputNode,
                                              session: AVAudioSession,
                                              mode: AVAudioSession.Mode) async -> AVAudioFormat? {
         for attempt in 0..<10 {
+            if Task.isCancelled { return nil }
             let format = inputNode.outputFormat(forBus: 0)
             if format.sampleRate > 0, format.channelCount > 0 {
                 return format
@@ -351,7 +330,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
         return nil
     }
 
-    /// installInputTap 的异步版本：装 tap 的部分与同步版一致，仅等待方式不同
+    /// 安装/重装输入 tap：一律按输入节点「当前」输出格式安装。
+    /// VPIO 开启后系统会重配置 I/O 单元，输入节点输出格式随之改变
+    /// （采样率/通道数/布局都可能变）；按旧格式装的 tap 会用过期布局解读
+    /// 新音频——到达识别器的是近静音乱码，人声完全听不到（build 21 实测
+    /// 电平掉到 2e-6）。配置变化后必须用本方法重装。
+    /// 全异步实现（任务书 P1-1）：无主线程 Thread.sleep，等待可被取消
     private func installInputTapAsync() async -> Bool {
         let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
         let session = AVAudioSession.sharedInstance()
@@ -375,63 +359,13 @@ final class VoiceInputManager: NSObject, ObservableObject {
         let pcm = micPCM
         let detector = SilenceDetector()
         let onSilence = onSilenceHandler
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, avTime in
+            // P1-2（任务书）：用 AVAudioTime 硬件时间替代 Date()，
+            // 与输出 tap 同一时间基准，波形互相关才对齐
+            let hostTime = audioHostTimeSeconds(avTime)
             box.append(buffer)
             envelope.append(buffer: buffer)
-            pcm.append(buffer: buffer)
-            guard let channelData = buffer.floatChannelData?[0] else { return }
-            let frameLength = Int(buffer.frameLength)
-            guard frameLength > 0 else { return }
-            var sum: Float = 0
-            for index in 0..<frameLength {
-                sum += abs(channelData[index])
-            }
-            let averageAmplitude = sum / Float(frameLength)
-            probe.level = averageAmplitude
-            probe.note(averageAmplitude)
-            if let onSilence, detector.feed(averageAmplitude: averageAmplitude) {
-                DispatchQueue.main.async {
-                    onSilence()
-                }
-            }
-        }
-        tapInstalled = true
-        return true
-    }
-
-    private func installInputTap() -> Bool {
-        // 每次都按「当前」输入格式安装；格式还没就绪时等一会（首次授权、
-        // 朗读结束切换会话），并把格式的取值和安装放在同一步，避免用过期格式
-        // 调 installTap 触发 OC 异常闪退
-        let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
-        let session = AVAudioSession.sharedInstance()
-        var format = waitForRecordingFormat(audioEngine.inputNode, session: session, mode: mode)
-        if format == nil, !echoCancellationActive {
-            // 新引擎的输入节点可能缓存了失效格式：重建引擎再等一次（VPIO 会话不重建，
-            // 以免丢掉语音处理配置）
-            DiagReport.send("mic-rebuild-retry mode=\(mode.rawValue)")
-            rebuildAudioEngine()
-            format = waitForRecordingFormat(audioEngine.inputNode, session: session, mode: mode)
-        }
-        guard let format else {
-            // 路由切换的瞬时态：保留旧 tap，等下一次配置变化
-            return tapInstalled
-        }
-        let inputNode = audioEngine.inputNode
-        if tapInstalled {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        let box = requestBox
-        let probe = micProbe
-        let envelope = micEnvelope
-        let pcm = micPCM
-        let detector = SilenceDetector()
-        let onSilence = onSilenceHandler
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            box.append(buffer)
-            envelope.append(buffer: buffer)
-            pcm.append(buffer: buffer)
+            pcm.append(buffer: buffer, time: hostTime)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
             guard frameLength > 0 else { return }
@@ -696,6 +630,9 @@ final class RecognitionRequestBox: @unchecked Sendable {
         return old
     }
 
+    /// P1-4 评估：锁内只有一次指针 append（纳秒级），audio 回调不会因此可感知地
+    /// 阻塞；若改为「锁外 append」，setRequest/swapOut 与 append 并发时可能把音频
+    /// 写进已 endAudio 的 request（use-after-endAudio 崩溃）。保持锁内 append 最安全
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         stored?.append(buffer)
@@ -707,7 +644,13 @@ final class RecognitionRequestBox: @unchecked Sendable {
 /// 电平不单独上报（闭包链路不可靠），而是捎带进 barge-echo / barge-stall-restart 等
 /// 已验证能编译进二进制的诊断日志里
 final class MicLevelProbe: @unchecked Sendable {
-    var level: Float = 0
+    /// P1-3（任务书）：tap 音频线程写、主线程读，加锁保护；回调里只做赋值，无耗时操作
+    private let levelLock = NSLock()
+    private var _level: Float = 0
+    var level: Float {
+        get { levelLock.lock(); defer { levelLock.unlock() }; return _level }
+        set { levelLock.lock(); _level = newValue; levelLock.unlock() }
+    }
     /// 最近约 0.6 秒的峰值电平（音频线程写入，主线程读取）：
     /// 用来区分「真人在说话」和「识别器从极轻回响里编出来的文字」
     private let lock = NSLock()

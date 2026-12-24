@@ -32,6 +32,8 @@ enum CosyVoiceTTS {
         case badURL
         case badResponse(Int)
         case noAudio
+        /// 服务端流内明确报错（{"error":...}）：合成失败，不是正常结束（任务书 P1-1）
+        case server(String)
 
         var errorDescription: String? {
             switch self {
@@ -41,6 +43,8 @@ enum CosyVoiceTTS {
                 return "语音服务返回错误（HTTP \(code)）"
             case .noAudio:
                 return "语音服务没有返回音频"
+            case .server(let msg):
+                return "语音服务合成失败：\(msg)"
             }
         }
     }
@@ -195,6 +199,9 @@ enum CosyVoiceTTS {
                     if let error { cont.resume(throwing: error); return }
                     if delegate.statusCode < 200 || delegate.statusCode >= 300 {
                         cont.resume(throwing: CosyVoiceError.badResponse(delegate.statusCode))
+                    } else if let se = delegate.streamError {
+                        // 流内错误行：明确失败，已收到的音频块保留（任务书 P1-1）
+                        cont.resume(throwing: CosyVoiceError.server(se))
                     } else {
                         cont.resume(returning: ())
                     }
@@ -213,7 +220,22 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
     var onChunk: ((Data) -> Void)?
     var onFinish: ((Error?) -> Void)?
     var statusCode = 200
+    /// 服务端流内错误行（只记第一条）；didComplete 冲刷后由 onFinish 消费
+    var streamError: String?
     private var buffer = Data()
+
+    /// 解析一行 NDJSON：{"wav":...} 是音频块；{"error":...} 记录为流错误
+    private func parseLine(_ line: Data) {
+        guard !line.isEmpty,
+              let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { return }
+        if let err = obj["error"] as? String {
+            if streamError == nil { streamError = err }
+            return
+        }
+        guard let b64 = obj["wav"] as? String,
+              let wav = Data(base64Encoded: b64), wav.count > 44 else { return }
+        onChunk?(wav)
+    }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
@@ -230,11 +252,7 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
         while let nl = buffer.firstIndex(of: 0x0A) {
             let line = buffer.subdata(in: buffer.startIndex..<nl)
             buffer.removeSubrange(buffer.startIndex...nl)
-            guard !line.isEmpty,
-                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let b64 = obj["wav"] as? String,
-                  let wav = Data(base64Encoded: b64), wav.count > 44 else { continue }
-            onChunk?(wav)
+            parseLine(line)
         }
     }
 
@@ -244,11 +262,7 @@ final class TTSStreamDelegate: NSObject, URLSessionDataDelegate {
         if !buffer.isEmpty {
             let line = buffer
             buffer.removeAll()
-            if let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-               let b64 = obj["wav"] as? String,
-               let wav = Data(base64Encoded: b64), wav.count > 44 {
-                onChunk?(wav)
-            }
+            parseLine(line)
         }
         onFinish?(error)
     }

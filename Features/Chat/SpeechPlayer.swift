@@ -54,12 +54,14 @@ final class SpeechPlayer: NSObject, ObservableObject {
     /// 语音输入端提供的朗读引擎（回声消除生效时）：VPIO 只认同引擎的播放
     /// 作为回声消除参考信号，朗读必须经它渲染
     private var sharedEngine: AVAudioEngine?
+    /// P0-3（任务书）：系统语音 utterance 身份标识——旧 utterance 的
+    /// didFinish/didCancel 回调不得清除新一轮朗读状态
+    private var systemSpeechGen = 0
+    private var systemUtteranceGen: [ObjectIdentifier: Int] = [:]
     private var usingSharedEngine = false
     /// 共享引擎启动失败重试计数（AEC 会话不静默降级，先重试一次）
     private var engineStartAttempts = 0
     /// 流式朗读的原文与消息 ID：共享引擎彻底起不来时转系统语音用
-    private var streamFallbackText = ""
-    private var streamFallbackMessageID = ""
 
     private override init() {
         super.init()
@@ -111,8 +113,6 @@ final class SpeechPlayer: NSObject, ObservableObject {
             streamActive = true
             streamGotAudio = false
             engineStartAttempts = 0
-            streamFallbackText = cleaned
-            streamFallbackMessageID = messageID
             pendingChunks.removeAll()
             diagChunks = 0
             diagSeconds = 0
@@ -142,19 +142,32 @@ final class SpeechPlayer: NSObject, ObservableObject {
                             DiagReport.send("tts-stream-done chunks=\(self.diagChunks)")
                             self.checkStreamFinish()
                         } else {
-                            // HTTP 成功但一块音频都没收到：回退系统语音并上报
+                            // HTTP 成功但一块音频都没收到：上报
                             DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
-                            self.speakWithSystem(cleaned, messageID: messageID)
+                            if self.sharedEngine != nil {
+                                // P0-2：AEC 模式不得切系统语音（无 VPIO 参考信号）
+                                self.terminateAECSpeech("TTS 未返回任何音频")
+                            } else {
+                                self.speakWithSystem(cleaned, messageID: messageID)
+                            }
                         }
                     case .failed(let message):
                         self.streamActive = false
                         if Task.isCancelled { return }
                         if self.streamGotAudio {
-                            self.checkStreamFinish()  // 已播出一部分后中断：就此停止
+                            // 已播出一部分后中断（含服务端流内报错）：保留已收音频，就此停止
+                            self.lastDiag += "｜朗读中断（部分音频已播）"
+                            DiagReport.send("tts-partial-fail \(message)")
+                            self.checkStreamFinish()
                         } else {
                             DiagReport.send("tts-error \(message)")
                             self.lastDiag = "朗读失败：\(message)"
-                            self.speakWithSystem(cleaned, messageID: messageID)
+                            if self.sharedEngine != nil {
+                                // P0-2：AEC 模式不补播、不绕过共享引擎
+                                self.terminateAECSpeech(message)
+                            } else {
+                                self.speakWithSystem(cleaned, messageID: messageID)
+                            }
                         }
                     }
                 }
@@ -214,6 +227,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
         }
         audioPlayer?.stop()
         audioPlayer = nil
+        // P0-3：使全部旧 utterance 身份失效，其回调不会污染新状态
+        systemSpeechGen += 1
+        systemUtteranceGen.removeAll()
         speakingMessageID = nil
     }
 
@@ -224,6 +240,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
         diagAnyAudio = true
         DiagReport.send("tts-chunk n=\(diagChunks + 1) bytes=\(data.count)")
         if engineBroken {
+            if sharedEngine != nil {
+                // P0-2：AEC 模式引擎已坏，不得走逐块 AVAudioPlayer
+                terminateAECSpeech("音频引擎不可用")
+                return
+            }
             // 引擎已确认无声：继续逐块 AVAudioPlayer 播放
             pendingChunks.append(data)
             playNextChunk()
@@ -247,13 +268,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
                             return
                         }
                         DiagReport.send("tts-engine-fail shared=1 giveup")
-                        lastDiag = "朗读失败：回声消除音频引擎无法启动，已切换系统语音"
-                        pendingBuffers.removeAll()
-                        bufferedSeconds = 0
-                        streamActive = false
-                        if !streamFallbackMessageID.isEmpty {
-                            speakWithSystem(streamFallbackText, messageID: streamFallbackMessageID)
-                        }
+                        // P0-2：AEC 模式禁止转系统语音（拿不到 VPIO 参考信号），
+                        // 明确报错并安全终止本次朗读
+                        terminateAECSpeech("回声消除音频引擎无法启动")
                         return
                     }
                     // 普通手动朗读：保留原有逐块 AVAudioPlayer 兜底
@@ -272,6 +289,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
             drainPendingBuffers()
             startFallbackWatchdogIfNeeded()
         } else {
+            if sharedEngine != nil {
+                // P0-2：AEC 模式解析失败不得转逐块 AVAudioPlayer（绕开共享引擎）；
+                // 记录错误并安全终止
+                terminateAECSpeech("音频数据解析失败")
+                return
+            }
             // 解析失败：已缓冲的音频全部转入逐块路径，拆掉引擎（若有）
             for item in pendingBuffers { pendingChunks.append(item.data) }
             pendingBuffers.removeAll()
@@ -304,8 +327,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
         }
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
         let probe = SignalProbe()
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
-            probe.feed(buffer)
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, avTime in
+            probe.feed(buffer, avTime: avTime)
         }
         do {
             if !engine.isRunning {
@@ -357,6 +380,11 @@ final class SpeechPlayer: NSObject, ObservableObject {
             // 探针没测到任何信号 = 引擎没出声（无论渲染与否）→ 转兜底
             if self.signalProbe?.hadSignal != true,
                self.scheduledUnplayed > 0 || !self.pendingBuffers.isEmpty {
+                if self.sharedEngine != nil {
+                    // P0-2：AEC 模式禁止转逐块 AVAudioPlayer；明确报错终止
+                    self.terminateAECSpeech("共享引擎 2 秒无输出")
+                    return
+                }
                 self.fallbackToAVAudioPlayer()
                 self.lastDiag += "｜引擎无声→已转逐块播放"
                 DiagReport.send("tts-engine-silent-fallback")
@@ -409,13 +437,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
         // 流已结束但引擎从未启动（音频太短未达阈值）：冲刷为逐块播放
         if audioEngine == nil && playerNode == nil && !pendingBuffers.isEmpty {
             if sharedEngine != nil {
-                // AEC 会话：缓冲音频不得从逐块播放后门溜走（同样绕开 VPIO）
+                // AEC 会话：缓冲音频不得从逐块播放后门溜走，也不得转系统语音
                 DiagReport.send("tts-engine-fail shared=1 flush-blocked")
-                pendingBuffers.removeAll()
-                bufferedSeconds = 0
-                if !streamFallbackMessageID.isEmpty {
-                    speakWithSystem(streamFallbackText, messageID: streamFallbackMessageID)
-                }
+                terminateAECSpeech("缓冲音频无法播放")
                 return
             }
             for item in pendingBuffers { pendingChunks.append(item.data) }
@@ -485,8 +509,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
             else { return "fail" }
             engine.connect(node, to: engine.mainMixerNode, format: fmt)
             let probe = SignalProbe()
-            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
-                probe.feed(buffer)
+            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, avTime in
+                probe.feed(buffer, avTime: avTime)
             }
             try engine.start()
             node.scheduleBuffer(Self.toneBuffer(freq: 440, rate: 24000, seconds: 0.6),
@@ -599,8 +623,37 @@ final class SpeechPlayer: NSObject, ObservableObject {
             utterance.voice = voice
         }
         utterance.rate = 0.48
+        // P0-3：每条 utterance 一个 generation，回调只认当前代
+        systemSpeechGen += 1
+        systemUtteranceGen[ObjectIdentifier(utterance)] = systemSpeechGen
         speakingMessageID = messageID
         synthesizer.speak(utterance)
+    }
+
+    /// P0-2：AEC 模式安全终止朗读——绝不回退独立 AVAudioPlayer/系统语音
+    /// （会绕开共享 VPIO 引擎、丢失播放参考信号使回声消除失效）。
+    /// 共享引擎属于语音输入会话（麦克风可能仍在用）：只拆播放节点，不停引擎
+    private func terminateAECSpeech(_ message: String) {
+        DiagReport.send("tts-aec-terminate reason=\(message)")
+        lastDiag = "朗读终止：\(message)"
+        streamActive = false
+        pendingChunks.removeAll()
+        pendingBuffers.removeAll()
+        scheduledItems.removeAll()
+        scheduledUnplayed = 0
+        bufferedSeconds = 0
+        if let node = playerNode { node.stop() }
+        if let engine = audioEngine {
+            if let node = playerNode { engine.detach(node) }
+            if signalProbe != nil { engine.mainMixerNode.removeTap(onBus: 0) }
+        }
+        playerNode = nil
+        audioEngine = nil
+        signalProbe = nil
+        usingSharedEngine = false
+        fallbackCheckTask?.cancel()
+        fallbackCheckTask = nil
+        speakingMessageID = nil
     }
 
     /// 统一走外放（扬声器），而不是听筒
@@ -613,8 +666,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
     /// 从 WAV 字节流解析出 PCMBuffer（16-bit PCM，任意采样率/声道数）
     static func pcmBuffer(fromWav data: Data) -> AVAudioPCMBuffer? {
         let bytes = [UInt8](data)
+        // P1-3（任务书）：校验 RIFF/WAVE 文件标识
         guard bytes.count > 44,
-              bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46  // "RIFF"
+              bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,  // "RIFF"
+              bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45  // "WAVE"
         else { return nil }
         var i = 12
         var sampleRate = 0
@@ -626,6 +681,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             let size = Int(bytes[i + 4]) | (Int(bytes[i + 5]) << 8)
                 | (Int(bytes[i + 6]) << 16) | (Int(bytes[i + 7]) << 24)
             if id == "fmt " && i + 24 <= bytes.count {
+                // 仅接受 PCM 编码（audioFormat == 1）
+                let audioFormat = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
+                guard audioFormat == 1 else { return nil }
                 channels = Int(bytes[i + 10]) | (Int(bytes[i + 11]) << 8)
                 sampleRate = Int(bytes[i + 12]) | (Int(bytes[i + 13]) << 8)
                     | (Int(bytes[i + 14]) << 16) | (Int(bytes[i + 15]) << 24)
@@ -638,7 +696,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
             }
             i += 8 + size + (size % 2)
         }
-        guard sampleRate > 0, channels > 0, bitsPerSample == 16,
+        // 采样率范围校验（服务端固定 24kHz；容忍 8k~96k 设备采样率）
+        guard sampleRate >= 8000, sampleRate <= 96000, channels > 0, channels <= 2, bitsPerSample == 16,
               let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                          sampleRate: Double(sampleRate),
                                          channels: AVAudioChannelCount(channels),
@@ -706,12 +765,19 @@ extension SpeechPlayer: AVAudioPlayerDelegate {
 extension SpeechPlayer: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            // P0-3：旧 utterance 的迟到回调不得清除新一轮状态
+            let oid = ObjectIdentifier(utterance)
+            guard let gen = self.systemUtteranceGen[oid], gen == self.systemSpeechGen else { return }
+            self.systemUtteranceGen.removeValue(forKey: oid)
             self.speakingMessageID = nil
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            let oid = ObjectIdentifier(utterance)
+            guard let gen = self.systemUtteranceGen[oid], gen == self.systemSpeechGen else { return }
+            self.systemUtteranceGen.removeValue(forKey: oid)
             self.speakingMessageID = nil
         }
     }

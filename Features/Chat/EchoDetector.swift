@@ -19,14 +19,15 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
         self.capacity = capacity
     }
 
-    /// 从 PCM buffer 计算包络并写入（音频线程调用，不拷贝整段数据）
-    func append(buffer: AVAudioPCMBuffer) {
+    /// 从 PCM buffer 计算包络并写入（音频线程调用，不拷贝整段数据）。
+    /// time：本段起始时刻（秒，AVAudioTime hostTime 基准优先；nil 时退回 Date()）
+    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
         guard n > 0, sr > 0 else { return }
         let perFrame = max(1, Int(sr * frameDuration))
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = time ?? Date().timeIntervalSinceReferenceDate
         var i = 0
         while i < n {
             let end = min(i + perFrame, n)
@@ -168,7 +169,8 @@ final class PCMRingBuffer: @unchecked Sendable {
         self.capacity = capacity
     }
 
-    func append(buffer: AVAudioPCMBuffer) {
+    /// time：本段起始时刻（秒，AVAudioTime hostTime 基准优先；nil 时退回 Date()）
+    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
@@ -183,7 +185,7 @@ final class PCMRingBuffer: @unchecked Sendable {
             for k in 0..<step { sum += ch[base + k] }
             decimated[i] = sum / Float(step)
         }
-        let now = Date().timeIntervalSinceReferenceDate
+        let now = time ?? Date().timeIntervalSinceReferenceDate
         lock.lock()
         samples.append(contentsOf: decimated)
         if samples.count > capacity {

@@ -675,32 +675,39 @@ struct ConversationView: View {
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
-            await MainActor.run {
+            let proceed = await MainActor.run { () -> Bool in
                 guard voiceMode, autoModeEnabled, turnState == .listening,
-                      generation == autoListenGeneration else { return }
-                voice.start(
-                    onTranscript: { text in
-                        if text != liveText {
-                            lastTranscriptChange = Date()
-                        }
-                        liveText = text
-                    },
-                    onSilence: {
-                        // 显式切回主线程：stopAndWaitFinal/handleAutoUtterance 都改 UI 状态
-                        Task { @MainActor in
-                            let final = await voice.stopAndWaitFinal()
-                            handleAutoUtterance(final.isEmpty ? liveText : final)
-                        }
-                    },
-                    onTaskFinished: { text in
-                        handleAutoUtterance(text)
+                      generation == autoListenGeneration else { return false }
+                return true
+            }
+            guard proceed else { return }
+            // P1-1（任务书）：start 已异步化，路由等待用 Task.sleep，不再阻塞主线程
+            await voice.start(
+                onTranscript: { text in
+                    if text != liveText {
+                        lastTranscriptChange = Date()
                     }
-                )
-                if !voice.isRecording {
+                    liveText = text
+                },
+                onSilence: {
+                    // 显式切回主线程：stopAndWaitFinal/handleAutoUtterance 都改 UI 状态
+                    Task { @MainActor in
+                        let final = await voice.stopAndWaitFinal()
+                        handleAutoUtterance(final.isEmpty ? liveText : final)
+                    }
+                },
+                onTaskFinished: { text in
+                    handleAutoUtterance(text)
+                }
+            )
+            await MainActor.run {
+                // 等待期间可能已退出/换代：校验 generation 再落状态
+                guard generation == autoListenGeneration else { return }
+                if voice.isRecording {
+                    startAutoWatchdog(generation: generation)
+                } else {
                     chat.errorMessage = voice.errorMessage ?? "麦克风启动失败，请重试。"
                     turnState = .ready
-                } else {
-                    startAutoWatchdog(generation: generation)
                 }
             }
         }
@@ -793,42 +800,45 @@ struct ConversationView: View {
         echoCorrelation = 0
         echoWaveCorrelation = 0
         bargeInterruptPeak = 0
-        voice.start(
-            onTranscript: { text in
-                lastBargeTx = Date()
-                bargeHadTx = true
-                handleBargeInTranscript(text, generation: generation)
-            },
-            onSilence: nil,
-            onTaskFinished: { _ in
-                // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
-                // 已打断（turnState 已变）或朗读已结束则不再重启
-                DiagReport.send("barge-task-end attempt=\(attempt) state=\(turnState)")
-                guard turnState == .speaking, generation == autoListenGeneration else { return }
-                lastBargeNorm = ""
-                lastBargeRaw = ""
-                bargePendingDelta = ""
-                bargePendingRaw = ""
-                lastBargeTx = Date()
-                voice.restartRecognitionTask()
-            },
-               echoCancellation: true)
-        if voice.isRecording {
-            DiagReport.send("barge-mic-ok attempt=\(attempt) aec=\(voice.echoCancellationActive)")
-            startAutoWatchdog(generation: generation)
-            startBargeStallWatchdog(generation: generation)
-            startEchoCorrelationWatchdog(generation: generation)
-        } else {
-            let err = voice.errorMessage ?? "unknown"
-            DiagReport.send("barge-mic-fail attempt=\(attempt) err=\(err)")
-            if attempt < 3 && turnState == .speaking {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    guard turnState == .speaking else { return }
-                    startBargeInListening(attempt: attempt + 1)
-                }
+        // P1-1（任务书）：start 异步化后在 Task 中等待；完成后必须校验 generation，
+        // 防止旧一轮的启动结果污染新一轮状态
+        Task { @MainActor in
+            await voice.start(
+                onTranscript: { text in
+                    lastBargeTx = Date()
+                    bargeHadTx = true
+                    handleBargeInTranscript(text, generation: generation)
+                },
+                onSilence: nil,
+                onTaskFinished: { _ in
+                    // 识别任务在朗读中途结束（超时/判定完结）：重启打断监听继续听；
+                    // 已打断（turnState 已变）或朗读已结束则不再重启
+                    DiagReport.send("barge-task-end attempt=\(attempt) state=\(turnState)")
+                    guard turnState == .speaking, generation == autoListenGeneration else { return }
+                    lastBargeNorm = ""
+                    lastBargeRaw = ""
+                    bargePendingDelta = ""
+                    bargePendingRaw = ""
+                    lastBargeTx = Date()
+                    voice.restartRecognitionTask()
+                },
+                   echoCancellation: true)
+            guard generation == autoListenGeneration else { return }
+            if voice.isRecording {
+                DiagReport.send("barge-mic-ok attempt=\(attempt) aec=\(voice.echoCancellationActive)")
+                startAutoWatchdog(generation: generation)
+                startBargeStallWatchdog(generation: generation)
+                startEchoCorrelationWatchdog(generation: generation)
             } else {
-                chat.errorMessage = "朗读期间麦克风启动失败：\(err)。可点按圆圈跳过朗读。"
+                let err = voice.errorMessage ?? "unknown"
+                DiagReport.send("barge-mic-fail attempt=\(attempt) err=\(err)")
+                if attempt < 3 && turnState == .speaking {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard turnState == .speaking, generation == autoListenGeneration else { return }
+                    startBargeInListening(attempt: attempt + 1)
+                } else {
+                    chat.errorMessage = "朗读期间麦克风启动失败：\(err)。可点按圆圈跳过朗读。"
+                }
             }
         }
     }
@@ -847,17 +857,31 @@ struct ConversationView: View {
     private func performBargeIn(reason: String, spoken: String, userText: String,
                                 peak: Float, generation: Int) -> Bool {
         guard generation == autoListenGeneration, turnState == .speaking else { return false }
+        // P0-1（任务书）：先合并打断前已缓存的用户识别文字（pending），再清空。
+        // 声学 VAD 触发时 ASR 可能已识别出前一两个字，传空串也不能把它们丢掉；
+        // 前缀重合时取长者，避免重复拼接
+        let mergedUserText: String
+        let cached = bargePendingRaw
+        if userText.isEmpty {
+            mergedUserText = cached
+        } else if cached.isEmpty {
+            mergedUserText = userText
+        } else if cached.hasPrefix(userText) || userText.hasPrefix(cached) {
+            mergedUserText = cached.count >= userText.count ? cached : userText
+        } else {
+            mergedUserText = cached + userText
+        }
         bargePendingDelta = ""
         bargePendingRaw = ""
-        bargeUserText = userText
-        liveText = userText
+        bargeUserText = mergedUserText
+        liveText = mergedUserText
         interruptedSpoken = spoken
         didBargeInterrupt = true
         bargeInterruptPeak = peak
         bargeInSpokenText = ""
         lastTranscriptChange = Date()
         turnState = .listening
-        DiagReport.send("barge-in reason=\(reason) peak=\(String(format: "%.4f", peak)) text=<\(userText.prefix(24))>")
+        DiagReport.send("barge-in reason=\(reason) peak=\(String(format: "%.4f", peak)) text=<\(mergedUserText.prefix(24))>")
         speechPlayer.stop()
         return true
     }
@@ -872,7 +896,11 @@ struct ConversationView: View {
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 let mic = voice.micEnvelopeFrames
                 let out = speechPlayer.outputEnvelopeFrames()
-                if mic.isEmpty || out.isEmpty {
+                // P1-1（任务书）：只有确认存在播放输出（有回声消除参考信号）才允许
+                // 基于播放参考的声学 VAD。TTS 未出声/句间空档时 corr=0，
+                // 不能把环境噪声当成真人插话
+                let outputPresent = !out.isEmpty
+                if mic.isEmpty || !outputPresent {
                     echoCorrelation = 0
                 } else {
                     echoCorrelation = EchoDetector.correlation(mic: mic, output: out)
@@ -881,7 +909,11 @@ struct ConversationView: View {
                     mic: voice.micPCMSnapshot(), out: speechPlayer.outputPCMSnapshot())
                 // VAD：人声特征 = 电平够大 + 包络不跟随播放（回声的相关度实测 ≥0.33）
                 let peak = voice.micProbe.recentPeak
-                let userVoice = peak >= 0.03 && echoCorrelation < 0.25
+                let userVoice = outputPresent && peak >= 0.03 && echoCorrelation < 0.25
+                if !outputPresent, peak >= 0.03 {
+                    // 日志区分：无输出（本条）/ 回声（barge-echo-*）/ 疑似真人（barge-vad-interrupt）
+                    DiagReport.send("barge-vad-no-output peak=\(String(format: "%.4f", peak))")
+                }
                 // 句间空档/残响会让 corr 短暂掉到 0，单靠电平会误停朗读。
                 // 若当前已识别文字主要是 AI 刚朗读的原文，先不触发 VAD 打断。
                 let recentBargeText = (bargeUserText + bargePendingRaw)
@@ -897,7 +929,7 @@ struct ConversationView: View {
                     DiagReport.send("barge-vad-interrupt peak=\(String(format: "%.4f", peak)) corr=\(String(format: "%.2f", echoCorrelation))")
                     performBargeIn(reason: "acousticVAD",
                                    spoken: normalizeForEchoFilter(bargeInSpokenText),
-                                   userText: "", peak: peak, generation: generation)
+                                   userText: bargePendingRaw, peak: peak, generation: generation)
                     return
                 }
             }
@@ -1224,11 +1256,9 @@ struct ConversationView: View {
                 }
                 return
             }
-            await MainActor.run {
-                voice.start(onTranscript: { text in
-                    liveText = text
-                })
-            }
+            await voice.start(onTranscript: { text in
+                liveText = text
+            })
         }
     }
 
