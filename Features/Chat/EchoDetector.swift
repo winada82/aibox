@@ -77,6 +77,16 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
         frames.removeAll()
         lock.unlock()
     }
+
+    /// P0-3（v55 任务书）：完整重置——帧、时间基准锁全部清空，
+    /// 音频会话重建/路由切换后旧会话数据与基准状态不污染新会话
+    func reset() {
+        lock.lock()
+        frames.removeAll()
+        baseLocked = false
+        timeBaseIsHostTime = false
+        lock.unlock()
+    }
 }
 
 /// 声学回声检测：比较麦克风包络与扬声器输出包络的相关性。
@@ -235,9 +245,23 @@ final class PCMRingBuffer: @unchecked Sendable {
         defer { lock.unlock() }
         return (samples, endTime)
     }
+
+    /// P0-3（v55 任务书）：完整重置——采样、endTime、时间基准锁全部清空
+    func reset() {
+        lock.lock()
+        samples.removeAll()
+        endTime = 0
+        baseLocked = false
+        timeBaseIsHostTime = false
+        lock.unlock()
+    }
 }
 
 extension EchoDetector {
+    /// 前置条件（v55 任务书 P0-2）：mic 与 output 必须来自同一时间基准
+    /// （两端 timeBaseIsHostTime 一致），否则时间对齐无意义、不得据此
+    /// 计算相关性并把结果当真人插话依据——调用方（ConversationView 看门狗）
+    /// 负责校验基准一致性。
     /// 波形互相关：麦克风 PCM 与扬声器输出 PCM 的最大归一化互相关（0...1）。
     /// 返回 ≥0.35 基本可以确定麦克风听到的是扬声器正在播的内容（回声）；
     /// 真人说话时回声被稀释，相关度通常很低。

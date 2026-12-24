@@ -100,6 +100,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
                echoCancellation: Bool = false) async {
         errorMessage = nil
         stopRecognition()
+        // P0-3（v55 任务书）：新会话重置麦克风包络/PCM 环形缓冲，
+        // 旧会话数据不污染新一轮回声判定
+        micEnvelope.reset()
+        micPCM.reset()
         // P1-2（任务书）：先使旧会话状态失效——stopRecognition 不清 isRecording，
         // 旧录音残留 true 时新启动失败会留下假状态
         isRecording = false
@@ -214,12 +218,18 @@ final class VoiceInputManager: NSObject, ObservableObject {
         let installedFormat = inputNode.outputFormat(forBus: 0)
         DiagReport.send("mic-tap sr=\(Int(installedFormat.sampleRate)) ch=\(installedFormat.channelCount) aec=\(echoCancellationActive)")
 
+        // P0-1（v55 任务书）：prepare/start 前都校验会话代号；
+        // 旧任务失效后不得再启动引擎
+        guard startGeneration == startGen else { return }
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
             // 引擎启动偶发失败（会话刚切换/路由未就绪）：重新激活会话后重试一次
             DiagReport.send("mic-start-fail attempt=1 err=\(error.localizedDescription)")
+            // P0-1：清理旧任务资源前必须确认归属——会话已失效时 tap/引擎
+            // 属于新一轮录音，绝不能误删
+            guard startGeneration == startGen else { return }
             if tapInstalled {
                 inputNode.removeTap(onBus: 0)
                 tapInstalled = false
@@ -234,10 +244,14 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 errorMessage = "麦克风初始化失败，请稍后再试。"
                 return
             }
+            // P0-1：await 返回后再校验代号，失效则不 prepare/start
+            guard startGeneration == startGen else { return }
             audioEngine.prepare()
             do {
                 try audioEngine.start()
             } catch {
+                // P0-1：同样确认资源归属后才清理
+                guard startGeneration == startGen else { return }
                 if tapInstalled {
                     inputNode.removeTap(onBus: 0)
                     tapInstalled = false
@@ -437,6 +451,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 guard let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
                       [ .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange ].contains(reason) else { return }
                 DiagReport.send("audio-route-changed reason=\(raw)")
+                // P0-3（v55 任务书）：路由切换后重置包络/PCM，旧数据不污染新路由
+                self.micEnvelope.reset()
+                self.micPCM.reset()
                 await self.reinstallInputTapAsync()
             }
         }
@@ -446,6 +463,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
             Task { @MainActor in
                 guard let self, self.isRecording, !self.stoppedIntentionally else { return }
                 DiagReport.send("media-services-reset")
+                // P0-3（v55 任务书）：媒体服务重置 = 会话重建，重置环形缓冲
+                self.micEnvelope.reset()
+                self.micPCM.reset()
                 self.rebuildAudioEngine()
                 if self.echoCancellationActive {
                     // 引擎重建丢了 VPIO 配置：重新开启语音处理

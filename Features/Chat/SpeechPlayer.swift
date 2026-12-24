@@ -346,6 +346,8 @@ final class SpeechPlayer: NSObject, ObservableObject {
             return false
         }
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        // P0-3（v55 任务书）：每轮流朗读新建 SignalProbe 实例 = 全新空状态，
+        // 旧会话的包络/PCM/基准不会带入本轮
         let probe = SignalProbe()
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, avTime in
             probe.feed(buffer, avTime: avTime)
@@ -701,35 +703,52 @@ final class SpeechPlayer: NSObject, ObservableObject {
         let riffSize = Int(bytes[4]) | (Int(bytes[5]) << 8)
             | (Int(bytes[6]) << 16) | (Int(bytes[7]) << 24)
         guard riffSize >= 36, riffSize + 8 <= bytes.count else { return nil }
+        // P1-1（v55 任务书）：riffSize + 8 为有效解析边界，
+        // 每个 chunk 必须完整位于该边界内，越界/不完整一律拒绝
+        let riffEnd = riffSize + 8
         var i = 12
         var sampleRate = 0
         var channels = 0
         var bitsPerSample = 0
+        var blockAlign = 0
+        var byteRate = 0
         var dataBytes: [UInt8] = []
-        while i + 8 <= bytes.count {
+        while i + 8 <= riffEnd {
             let id = String(bytes: bytes[i..<i + 4], encoding: .ascii) ?? ""
-            let size = Int(bytes[i + 4]) | (Int(bytes[i + 5]) << 8)
+            let raw = Int(bytes[i + 4]) | (Int(bytes[i + 5]) << 8)
                 | (Int(bytes[i + 6]) << 16) | (Int(bytes[i + 7]) << 24)
+            guard raw >= 0 else { return nil }  // 拒绝负长度
+            let size = raw
+            // chunk（头 + 数据）必须完整位于 RIFF 有效范围内
+            guard i + 8 + size <= riffEnd else { return nil }
             if id == "fmt " {
-                // P1-4：fmt chunk 至少 16 字节；仅接受 PCM 编码（audioFormat == 1）
-                guard size >= 16, i + 24 <= bytes.count else { return nil }
-                let audioFormat = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
-                guard audioFormat == 1 else { return nil }
+                guard size >= 16, i + 24 <= riffEnd else { return nil }
+                // fmt 载荷偏移（chunk 数据区从 i+8 开始）：
+                // audioFormat@0 channels@2 sampleRate@4 byteRate@8 blockAlign@12 bits@14
+                let audioFormat = Int(bytes[i + 8]) | (Int(bytes[i + 9]) << 8)
+                // 修正 v53 的偏移错误：audioFormat 在 i+8（此前误读 i+20 的
+                // blockAlign，单声道时恒为 2，会把所有合法 WAV 拒掉）
+                guard audioFormat == 1 else { return nil }  // 仅接受 PCM 编码
                 channels = Int(bytes[i + 10]) | (Int(bytes[i + 11]) << 8)
                 sampleRate = Int(bytes[i + 12]) | (Int(bytes[i + 13]) << 8)
                     | (Int(bytes[i + 14]) << 16) | (Int(bytes[i + 15]) << 24)
+                byteRate = Int(bytes[i + 16]) | (Int(bytes[i + 17]) << 8)
+                    | (Int(bytes[i + 18]) << 16) | (Int(bytes[i + 19]) << 24)
+                blockAlign = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
                 bitsPerSample = Int(bytes[i + 22]) | (Int(bytes[i + 23]) << 8)
             } else if id == "data" {
-                // P1-4：data 声明长度超出实际数据 = 不完整 WAV，拒绝；
-                // 不再用 min() 静默截断后播放
-                guard size > 0, i + 8 + size <= bytes.count else { return nil }
+                // data 声明长度超出 RIFF 边界/实际数据 = 不完整 WAV，拒绝；
+                // 不静默截断后播放
+                guard size > 0, i + 8 + size <= riffEnd else { return nil }
                 dataBytes = Array(bytes[(i + 8)..<(i + 8 + size)])
                 break
             }
             i += 8 + size + (size % 2)
         }
-        // 采样率范围校验（服务端固定 24kHz；容忍 8k~96k 设备采样率）
+        // 采样率范围（服务端固定 24kHz；容忍 8k~96k）、blockAlign/byteRate 一致性校验
         guard sampleRate >= 8000, sampleRate <= 96000, channels > 0, channels <= 2, bitsPerSample == 16,
+              blockAlign == 2 * channels,
+              byteRate == sampleRate * blockAlign,
               let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                          sampleRate: Double(sampleRate),
                                          channels: AVAudioChannelCount(channels),

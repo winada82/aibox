@@ -889,6 +889,7 @@ struct ConversationView: View {
     private func startEchoCorrelationWatchdog(generation: Int) {
         Task { @MainActor in
             var voiceTicks = 0
+            var mismatchLogged = false
             while true {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 if Task.isCancelled { return }
@@ -901,21 +902,33 @@ struct ConversationView: View {
                 // （两端同为 hostTime 或同为 Date 时才可比），输出帧须有效振幅
                 // 且距 now 不超过 1.5 秒。无有效播放参考时 corr=0 不得判为真人
                 // 插话。声学阈值（0.03/0.25/voiceTicks>=2）保持不变
+                let basesAligned = !mic.isEmpty
+                    && voice.micEnvelopeTimeBaseIsHost == speechPlayer.outputEnvelopeTimeBaseIsHost
                 let outputPresent: Bool
                 if mic.isEmpty {
                     outputPresent = false
-                } else if let micNow = mic.last?.time,
-                          voice.micEnvelopeTimeBaseIsHost == speechPlayer.outputEnvelopeTimeBaseIsHost {
+                } else if basesAligned, let micNow = mic.last?.time {
+                    // 新鲜度窗口：过期输出帧不能证明当前正在播放
                     outputPresent = out.contains { $0.time >= micNow - 1.5 && $0.rms > 0.001 }
                 } else {
-                    // 时间基准无法对齐：保守只判「存在有效音频」，交给包络相关性
-                    // 与文字回声过滤把关
-                    outputPresent = out.contains { $0.rms > 0.001 }
+                    outputPresent = false
                 }
-                if mic.isEmpty || !outputPresent {
+                if !basesAligned {
+                    // P0-2（v55 任务书）：hostTime 与 Date 基准不一致时禁止计算
+                    // 包络相关性——错位数据的 correlation 无意义，绝不能把
+                    // correlation=0 当真人插话依据；置 1（视为不可判定/回声侧），
+                    // 并打一次 mismatch 诊断
+                    echoCorrelation = 1
+                    if !mismatchLogged {
+                        mismatchLogged = true
+                        DiagReport.send("barge-vad-hosttime-mismatch micHost=\(voice.micEnvelopeTimeBaseIsHost) outHost=\(speechPlayer.outputEnvelopeTimeBaseIsHost)")
+                    }
+                } else if !outputPresent {
                     echoCorrelation = 0
+                    mismatchLogged = false
                 } else {
                     echoCorrelation = EchoDetector.correlation(mic: mic, output: out)
+                    mismatchLogged = false
                 }
                 echoWaveCorrelation = EchoDetector.waveCorrelation(
                     mic: voice.micPCMSnapshot(), out: speechPlayer.outputPCMSnapshot())
