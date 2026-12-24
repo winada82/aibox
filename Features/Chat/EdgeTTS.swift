@@ -159,14 +159,14 @@ enum EdgeTTS {
         let box = SocketBox()
         box.socket = socket
         return try await withTaskCancellationHandler {
-        try await runSegment(socket: socket, session: session, text: text, rate: rate)
+        try await runSegment(socket: socket, session: session, text: text, voice: voice, rate: rate)
         } onCancel: {
             box.socket?.cancel(with: .goingAway, reason: nil)
         }
     }
 
     private static func runSegment(socket: URLSessionWebSocketTask, session: URLSession,
-                                   text: String, rate: String) async throws -> Data {
+                                   text: String, voice: String, rate: String) async throws -> Data {
         do {
             let configMessage = "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n" +
                 "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
