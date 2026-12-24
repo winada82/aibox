@@ -19,15 +19,33 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
         self.capacity = capacity
     }
 
+    /// 时间基准：hostTime（硬件时钟）或 Date（回退）。两端基准必须一致，
+    /// 混用时相关性的绝对时间对齐无意义（v54 任务书 P1-1）
+    private(set) var timeBaseIsHostTime = false
+    private var baseLocked = false
+
     /// 从 PCM buffer 计算包络并写入（音频线程调用，不拷贝整段数据）。
-    /// time：本段起始时刻（秒，AVAudioTime hostTime 基准优先；nil 时退回 Date()）
+    /// time：本段「起始时刻」（秒）——统一以 buffer 起始时间为基准，
+    /// 帧时间 = start + i/sr。nil 表示 hostTime 无效，退回 Date() 并
+    /// 以 (Date() - 时长) 换算起始时刻；与已锁定的基准不一致时丢弃该段，
+    /// 绝不混合两种基准的数据
     func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
         guard n > 0, sr > 0 else { return }
+        let useHost = time != nil
+        lock.lock()
+        if !baseLocked {
+            baseLocked = true
+            timeBaseIsHostTime = useHost
+        } else if timeBaseIsHostTime != useHost {
+            lock.unlock()
+            return  // 基准混用：丢弃，保证环内数据同一时间基准
+        }
+        lock.unlock()
         let perFrame = max(1, Int(sr * frameDuration))
-        let now = time ?? Date().timeIntervalSinceReferenceDate
+        let start = time ?? (Date().timeIntervalSinceReferenceDate - Double(n) / sr)
         var i = 0
         while i < n {
             let end = min(i + perFrame, n)
@@ -37,7 +55,7 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
                 sum += v * v
             }
             let rms = (sum / Float(end - i)).squareRoot()
-            let t = now - Double(n - i) / sr
+            let t = start + Double(i) / sr
             lock.lock()
             frames.append(EnvelopeFrame(time: t, rms: rms))
             if frames.count > capacity {
@@ -169,12 +187,27 @@ final class PCMRingBuffer: @unchecked Sendable {
         self.capacity = capacity
     }
 
-    /// time：本段起始时刻（秒，AVAudioTime hostTime 基准优先；nil 时退回 Date()）
+    /// 时间基准：hostTime（硬件时钟）或 Date（回退），环内禁止混用
+    private(set) var timeBaseIsHostTime = false
+    private var baseLocked = false
+
+    /// time：本段「起始时刻」（秒）——统一以 buffer 起始时间为基准；
+    /// nil 时退回 Date() 并换算起始时刻；与已锁定基准不一致时丢弃该段
     func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
         guard n > 0, sr > 0 else { return }
+        let useHost = time != nil
+        lock.lock()
+        if !baseLocked {
+            baseLocked = true
+            timeBaseIsHostTime = useHost
+        } else if timeBaseIsHostTime != useHost {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         let step = max(1, Int(sr / targetRate))
         let outCount = n / step
         guard outCount > 0 else { return }
@@ -185,13 +218,15 @@ final class PCMRingBuffer: @unchecked Sendable {
             for k in 0..<step { sum += ch[base + k] }
             decimated[i] = sum / Float(step)
         }
-        let now = time ?? Date().timeIntervalSinceReferenceDate
+        // 本段实际时长（8kHz 降采样后帧数 / 目标采样率）
+        let outRate = sr / Double(step)
+        let start = time ?? (Date().timeIntervalSinceReferenceDate - Double(n) / sr)
         lock.lock()
         samples.append(contentsOf: decimated)
         if samples.count > capacity {
             samples.removeFirst(samples.count - capacity)
         }
-        endTime = now
+        endTime = start + Double(outCount) / outRate
         lock.unlock()
     }
 

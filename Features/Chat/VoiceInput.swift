@@ -14,6 +14,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
     let micEnvelope = EnvelopeRingBuffer()
     /// 最近拾音包络快照
     var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
+    /// 麦克风包络的时间基准是否 hostTime（v54 任务书 P1-2：outputPresent 判断用）
+    var micEnvelopeTimeBaseIsHost: Bool { micEnvelope.timeBaseIsHostTime }
     /// 麦克风 PCM（8kHz 降采样）：波形级回声判定用
     let micPCM = PCMRingBuffer()
     func micPCMSnapshot() -> (samples: [Float], endTime: TimeInterval) { micPCM.snapshot() }
@@ -36,6 +38,10 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 识别任务代号：每次 start/stop 递增；旧任务的迟到回调（取消/结束后才到达）
     /// 一律丢弃，避免污染新会话（连环误重启会让麦克风形同虚设）
     private var taskGeneration = 0
+    /// P0-1（v54 任务书）：start() 生命周期代号——async start 挂起期间
+    /// 若发生 stop/退出语音模式/新一轮 start，旧代号失效，旧任务不得
+    /// 再安装 tap、启动引擎、创建识别任务或写 isRecording
+    private var startGeneration = 0
     /// 当前会话回声消除（VPIO）是否生效；诊断上报用
     private(set) var echoCancellationActive = false
     /// VPIO 重配置把引擎拉起来后的通知：引擎重启会停掉挂载的播放节点，
@@ -100,6 +106,8 @@ final class VoiceInputManager: NSObject, ObservableObject {
         stoppedIntentionally = false
         taskGeneration += 1
         let taskGen = taskGeneration
+        startGeneration += 1
+        let startGen = startGeneration
         self.onTaskFinished = onTaskFinished
 
         // 录音通道：麦克风 + 外放（不走听筒）
@@ -194,6 +202,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
         // 用过期格式装 tap（那会直接抛 OC 异常闪退）。
         onSilenceHandler = onSilence
         guard await installInputTapAsync() else {
+            guard startGeneration == startGen else { return }  // P0-1：旧会话静默退出
             let bad = inputNode.outputFormat(forBus: 0)
             DiagReport.send("mic-init-fail reason=format sr=\(Int(bad.sampleRate)) ch=\(bad.channelCount) mode=\(recordSession.mode.rawValue) aec=\(echoCancellationActive)")
             // P1-2：失败路径清理已创建的识别请求，避免残留引用
@@ -218,6 +227,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
             try? recordSession.setActive(false)
             try? recordSession.setActive(true)
             guard await installInputTapAsync() else {
+                guard startGeneration == startGen else { return }  // P0-1：旧会话静默退出
                 DiagReport.send("mic-init-fail reason=retry-format")
                 requestBox.setRequest(nil)
                 recognitionRequest = nil
@@ -240,6 +250,11 @@ final class VoiceInputManager: NSObject, ObservableObject {
             }
         }
 
+        // P0-1：await 挂起期间会话可能已失效——不再创建识别任务、不置 isRecording
+        guard startGeneration == startGen else {
+            DiagReport.send("mic-start-stale gen=\(startGen) cur=\(startGeneration)")
+            return
+        }
         recognitionTask = makeRecognitionTask(taskGen: taskGen)
         installSessionEventObservers()
         isRecording = true
@@ -337,14 +352,17 @@ final class VoiceInputManager: NSObject, ObservableObject {
     /// 电平掉到 2e-6）。配置变化后必须用本方法重装。
     /// 全异步实现（任务书 P1-1）：无主线程 Thread.sleep，等待可被取消
     private func installInputTapAsync() async -> Bool {
+        // P0-1：等待期间会话代号变了（stop/新一轮 start），等待结果作废
+        let startGen = startGeneration
         let mode: AVAudioSession.Mode = echoCancellationActive ? .voiceChat : .default
         let session = AVAudioSession.sharedInstance()
         var format = await waitForRecordingFormatAsync(audioEngine.inputNode, session: session, mode: mode)
-        if format == nil, !echoCancellationActive {
+        if format == nil, !echoCancellationActive, startGeneration == startGen {
             DiagReport.send("mic-rebuild-retry-async mode=\(mode.rawValue)")
             rebuildAudioEngine()
             format = await waitForRecordingFormatAsync(audioEngine.inputNode, session: session, mode: mode)
         }
+        guard startGeneration == startGen else { return false }
         guard let format else {
             return tapInstalled
         }
@@ -364,7 +382,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
             // 与输出 tap 同一时间基准，波形互相关才对齐
             let hostTime = audioHostTimeSeconds(avTime)
             box.append(buffer)
-            envelope.append(buffer: buffer)
+            // P1-1（v54 任务书）：麦克风包络与 PCM 都用 hostTime，
+            // 与扬声器端同一时间基准（buffer 起始时刻语义）
+            envelope.append(buffer: buffer, time: hostTime)
             pcm.append(buffer: buffer, time: hostTime)
             guard let channelData = buffer.floatChannelData?[0] else { return }
             let frameLength = Int(buffer.frameLength)
@@ -533,6 +553,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     func stop() {
         removeSessionEventObservers()
         stopRecognition()
+        startGeneration += 1  // P0-1：挂起中的旧 start 流程作废
         isRecording = false
         errorMessage = nil
 
@@ -546,6 +567,7 @@ final class VoiceInputManager: NSObject, ObservableObject {
     func stopAndWaitFinal(timeout: TimeInterval = 1.2) async -> String {
         finalText = ""
         stoppedIntentionally = true
+        startGeneration += 1  // P0-1：挂起中的旧 start 流程作废
         recognitionRequest?.endAudio()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             finalContinuation = continuation

@@ -122,6 +122,15 @@ final class SpeechPlayer: NSObject, ObservableObject {
             ttsTask = Task { [weak self] in
                 guard let self else { return }
                 let (events, cont) = AsyncStream<TTSStreamEvent>.makeStream(bufferingPolicy: .unbounded)
+                // P1-3（v54 任务书）：消费与网络接收并行——收到一块立即
+                // yield 并立即被下方消费循环处理播放，不再等全流结束才播。
+                // AsyncStream 严格 FIFO，音频块顺序不变；网络结束发 finished、
+                // 失败发 failed；async let 子任务继承 ttsTask 取消，stop()
+                // 取消时网络任务与消费循环一起停止；最后一块由 delegate 在
+                // didComplete 前冲刷，不丢失
+                async let consumption: Void = self.consumeTTSStream(
+                    events, generation: generation, cleaned: cleaned,
+                    messageID: messageID, cosyVoice: cosyVoice)
                 do {
                     try await CosyVoiceTTS.synthesizeStream(
                         text: cleaned, serverURL: serverURL, voice: cosyVoice,
@@ -131,49 +140,57 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     cont.yield(.failed(error.localizedDescription))
                 }
                 cont.finish()
-                for await event in events {
-                    guard self.playbackGeneration == generation else { break }
-                    switch event {
-                    case .chunk(let data):
-                        self.enqueueChunk(data, generation: generation)
-                    case .finished:
-                        self.streamActive = false
-                        if self.diagAnyAudio {
-                            DiagReport.send("tts-stream-done chunks=\(self.diagChunks)")
-                            self.checkStreamFinish()
-                        } else {
-                            // HTTP 成功但一块音频都没收到：上报
-                            DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
-                            if self.sharedEngine != nil {
-                                // P0-2：AEC 模式不得切系统语音（无 VPIO 参考信号）
-                                self.terminateAECSpeech("TTS 未返回任何音频")
-                            } else {
-                                self.speakWithSystem(cleaned, messageID: messageID)
-                            }
-                        }
-                    case .failed(let message):
-                        self.streamActive = false
-                        if Task.isCancelled { return }
-                        if self.streamGotAudio {
-                            // 已播出一部分后中断（含服务端流内报错）：保留已收音频，就此停止
-                            self.lastDiag += "｜朗读中断（部分音频已播）"
-                            DiagReport.send("tts-partial-fail \(message)")
-                            self.checkStreamFinish()
-                        } else {
-                            DiagReport.send("tts-error \(message)")
-                            self.lastDiag = "朗读失败：\(message)"
-                            if self.sharedEngine != nil {
-                                // P0-2：AEC 模式不补播、不绕过共享引擎
-                                self.terminateAECSpeech(message)
-                            } else {
-                                self.speakWithSystem(cleaned, messageID: messageID)
-                            }
-                        }
-                    }
-                }
+                _ = await consumption
             }
         } else {
             speakWithSystem(cleaned, messageID: messageID)
+        }
+    }
+
+    /// P1-3（v54 任务书）：TTS 流消费循环——与网络接收并行运行，
+    /// 逐块入队播放；generation 不符立即退出
+    private func consumeTTSStream(_ events: AsyncStream<TTSStreamEvent>,
+                                  generation: Int, cleaned: String,
+                                  messageID: String, cosyVoice: String) async {
+        for await event in events {
+            guard playbackGeneration == generation else { return }
+            switch event {
+            case .chunk(let data):
+                enqueueChunk(data, generation: generation)
+            case .finished:
+                streamActive = false
+                if diagAnyAudio {
+                    DiagReport.send("tts-stream-done chunks=\(diagChunks)")
+                    checkStreamFinish()
+                } else {
+                    // HTTP 成功但一块音频都没收到：上报
+                    DiagReport.send("tts-no-chunks voice=\(cosyVoice)")
+                    if sharedEngine != nil {
+                        // P0-2：AEC 模式不得切系统语音（无 VPIO 参考信号）
+                        terminateAECSpeech("TTS 未返回任何音频")
+                    } else {
+                        speakWithSystem(cleaned, messageID: messageID)
+                    }
+                }
+            case .failed(let message):
+                streamActive = false
+                if Task.isCancelled { return }
+                if streamGotAudio {
+                    // 已播出一部分后中断（含服务端流内报错）：保留已收音频，就此停止
+                    lastDiag += "｜朗读中断（部分音频已播）"
+                    DiagReport.send("tts-partial-fail \(message)")
+                    checkStreamFinish()
+                } else {
+                    DiagReport.send("tts-error \(message)")
+                    lastDiag = "朗读失败：\(message)"
+                    if sharedEngine != nil {
+                        // P0-2：AEC 模式不补播、不绕过共享引擎
+                        terminateAECSpeech(message)
+                    } else {
+                        speakWithSystem(cleaned, messageID: messageID)
+                    }
+                }
+            }
         }
     }
 
@@ -181,6 +198,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
     func outputEnvelopeFrames() -> [EnvelopeFrame] {
         signalProbe?.envelope.snapshot() ?? []
     }
+
+    /// 输出包络的时间基准是否 hostTime（v54 任务书 P1-2 判断用）
+    var outputEnvelopeTimeBaseIsHost: Bool { signalProbe?.envelope.timeBaseIsHostTime ?? false }
 
     /// 最近实际播放出去的 PCM（8kHz，波形级回声判定用）
     func outputPCMSnapshot() -> (samples: [Float], endTime: TimeInterval) {
@@ -636,6 +656,12 @@ final class SpeechPlayer: NSObject, ObservableObject {
     private func terminateAECSpeech(_ message: String) {
         DiagReport.send("tts-aec-terminate reason=\(message)")
         lastDiag = "朗读终止：\(message)"
+        // P0-2（v54 任务书）：使本轮播放会话彻底失效并取消 TTS 网络任务；
+        // 后续到达的音频块全部被 playbackGeneration 检查丢弃，不会再
+        // 重建播放节点或恢复朗读。共享引擎属于麦克风会话，这里绝不停止
+        playbackGeneration += 1
+        ttsTask?.cancel()
+        ttsTask = nil
         streamActive = false
         pendingChunks.removeAll()
         pendingBuffers.removeAll()
@@ -666,11 +692,15 @@ final class SpeechPlayer: NSObject, ObservableObject {
     /// 从 WAV 字节流解析出 PCMBuffer（16-bit PCM，任意采样率/声道数）
     static func pcmBuffer(fromWav data: Data) -> AVAudioPCMBuffer? {
         let bytes = [UInt8](data)
-        // P1-3（任务书）：校验 RIFF/WAVE 文件标识
+        // P1-3/P1-4（任务书）：校验 RIFF/WAVE 文件标识
         guard bytes.count > 44,
               bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,  // "RIFF"
               bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45  // "WAVE"
         else { return nil }
+        // RIFF 声明长度：声明比实际数据大 = 不完整 WAV，拒绝（不静默截断）
+        let riffSize = Int(bytes[4]) | (Int(bytes[5]) << 8)
+            | (Int(bytes[6]) << 16) | (Int(bytes[7]) << 24)
+        guard riffSize >= 36, riffSize + 8 <= bytes.count else { return nil }
         var i = 12
         var sampleRate = 0
         var channels = 0
@@ -680,8 +710,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
             let id = String(bytes: bytes[i..<i + 4], encoding: .ascii) ?? ""
             let size = Int(bytes[i + 4]) | (Int(bytes[i + 5]) << 8)
                 | (Int(bytes[i + 6]) << 16) | (Int(bytes[i + 7]) << 24)
-            if id == "fmt " && i + 24 <= bytes.count {
-                // 仅接受 PCM 编码（audioFormat == 1）
+            if id == "fmt " {
+                // P1-4：fmt chunk 至少 16 字节；仅接受 PCM 编码（audioFormat == 1）
+                guard size >= 16, i + 24 <= bytes.count else { return nil }
                 let audioFormat = Int(bytes[i + 20]) | (Int(bytes[i + 21]) << 8)
                 guard audioFormat == 1 else { return nil }
                 channels = Int(bytes[i + 10]) | (Int(bytes[i + 11]) << 8)
@@ -689,9 +720,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
                     | (Int(bytes[i + 14]) << 16) | (Int(bytes[i + 15]) << 24)
                 bitsPerSample = Int(bytes[i + 22]) | (Int(bytes[i + 23]) << 8)
             } else if id == "data" {
-                let end = min(i + 8 + size, bytes.count)
-                guard end > i + 8 else { return nil }
-                dataBytes = Array(bytes[(i + 8)..<end])
+                // P1-4：data 声明长度超出实际数据 = 不完整 WAV，拒绝；
+                // 不再用 min() 静默截断后播放
+                guard size > 0, i + 8 + size <= bytes.count else { return nil }
+                dataBytes = Array(bytes[(i + 8)..<(i + 8 + size)])
                 break
             }
             i += 8 + size + (size % 2)
@@ -703,8 +735,9 @@ final class SpeechPlayer: NSObject, ObservableObject {
                                          channels: AVAudioChannelCount(channels),
                                          interleaved: true)
         else { return nil }
+        // P1-4：帧对齐——数据长度必须是整帧（2 字节 × 声道数）
         let frameCount = dataBytes.count / (2 * channels)
-        guard frameCount > 0,
+        guard frameCount > 0, dataBytes.count % (2 * channels) == 0,
               let buf = AVAudioPCMBuffer(pcmFormat: format,
                                          frameCapacity: AVAudioFrameCount(frameCount))
         else { return nil }

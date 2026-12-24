@@ -896,10 +896,22 @@ struct ConversationView: View {
                 guard voiceMode, autoModeEnabled, turnState == .speaking else { return }
                 let mic = voice.micEnvelopeFrames
                 let out = speechPlayer.outputEnvelopeFrames()
-                // P1-1（任务书）：只有确认存在播放输出（有回声消除参考信号）才允许
-                // 基于播放参考的声学 VAD。TTS 未出声/句间空档时 corr=0，
-                // 不能把环境噪声当成真人插话
-                let outputPresent = !out.isEmpty
+                // P1-2（v54 任务书）：outputPresent 不是「有帧」，而是「最近输出
+                // 帧新鲜且含有效音频」：以麦克风最新帧时刻为同一时间基准的 now
+                // （两端同为 hostTime 或同为 Date 时才可比），输出帧须有效振幅
+                // 且距 now 不超过 1.5 秒。无有效播放参考时 corr=0 不得判为真人
+                // 插话。声学阈值（0.03/0.25/voiceTicks>=2）保持不变
+                let outputPresent: Bool
+                if mic.isEmpty {
+                    outputPresent = false
+                } else if let micNow = mic.last?.time,
+                          voice.micEnvelopeTimeBaseIsHost == speechPlayer.outputEnvelopeTimeBaseIsHost {
+                    outputPresent = out.contains { $0.time >= micNow - 1.5 && $0.rms > 0.001 }
+                } else {
+                    // 时间基准无法对齐：保守只判「存在有效音频」，交给包络相关性
+                    // 与文字回声过滤把关
+                    outputPresent = out.contains { $0.rms > 0.001 }
+                }
                 if mic.isEmpty || !outputPresent {
                     echoCorrelation = 0
                 } else {

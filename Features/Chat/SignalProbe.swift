@@ -5,7 +5,9 @@ import AVFoundation
 /// AVAudioEngine「已渲染」不等于「有声音」：探针挂在混音器输出上直接测幅度，
 /// 用于判定引擎路径到底有没有出声，杜绝"渲染了但静音"的盲区。
 /// AVAudioTime → 绝对时间戳（秒，hostTime 基准）；hostTime 无效（0）时返回 nil。
-/// 麦克风和输出 tap 都换算到同一基准，波形互相关的时间对齐才可靠（任务书 P1-2）
+/// AVAudioTime 对应 buffer「第一个采样」的时刻，即本段起始时间——
+/// 麦克风和输出都换算到同一基准、同一「起始时刻」语义，时间对齐才可靠
+/// （v54 任务书 P1-1）
 func audioHostTimeSeconds(_ avTime: AVAudioTime?) -> TimeInterval? {
     guard let avTime, avTime.hostTime != 0, avTime.hostTimeScale > 0 else { return nil }
     return Double(avTime.hostTime) / Double(avTime.hostTimeScale)
