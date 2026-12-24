@@ -83,6 +83,9 @@ struct Conversation: Identifiable, Codable, Hashable {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
+    /// 显式无参构造：声明自定义 init(from:) 后编译器不再生成成员构造
+    init() {}
+
     static func fresh() -> Conversation {
         Conversation()
     }
