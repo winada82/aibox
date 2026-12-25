@@ -14,6 +14,9 @@ final class VoiceInputManager: NSObject, ObservableObject {
     let micEnvelope = EnvelopeRingBuffer()
     /// 最近拾音包络快照
     var micEnvelopeFrames: [EnvelopeFrame] { micEnvelope.snapshot() }
+    /// P1（v56 任务书）：真实路由切换回调——ConversationView 借此同步重置
+    /// 输出侧回声参考缓冲，保证输入/输出两侧成对重建
+    var onAudioRouteChanged: (() -> Void)?
     /// 麦克风包络的时间基准是否 hostTime（v54 任务书 P1-2：outputPresent 判断用）
     var micEnvelopeTimeBaseIsHost: Bool { micEnvelope.timeBaseIsHostTime }
     /// 麦克风 PCM（8kHz 降采样）：波形级回声判定用
@@ -451,9 +454,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
                 guard let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
                       [ .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange ].contains(reason) else { return }
                 DiagReport.send("audio-route-changed reason=\(raw)")
-                // P0-3（v55 任务书）：路由切换后重置包络/PCM，旧数据不污染新路由
+                // P0-3/P1（v55/v56 任务书）：真实路由切换后重置输入侧
+                // 包络/PCM（时间基准锁随之复位，重装 tap 后重新建立基准）；
+                // 只清缓冲，不中断正在运行的共享音频引擎；输出侧经回调同步重置
                 self.micEnvelope.reset()
                 self.micPCM.reset()
+                self.onAudioRouteChanged?()
                 await self.reinstallInputTapAsync()
             }
         }

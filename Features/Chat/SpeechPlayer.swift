@@ -202,6 +202,15 @@ final class SpeechPlayer: NSObject, ObservableObject {
     /// 输出包络的时间基准是否 hostTime（v54 任务书 P1-2 判断用）
     var outputEnvelopeTimeBaseIsHost: Bool { signalProbe?.envelope.timeBaseIsHostTime ?? false }
 
+    /// P0/P1（v56 任务书）：真实音频路由切换时重置输出侧回声参考缓冲
+    /// （包络/PCM/信号闩/时间基准）。只清数据——正在运行的共享音频引擎
+    /// 不停止、不拆节点，麦克风会话不受影响；普通句间停顿不得调用
+    func resetOutputEchoBuffers() {
+        guard let probe = signalProbe else { return }
+        probe.reset()
+        DiagReport.send("output-echo-buffers-reset route-switch")
+    }
+
     /// 最近实际播放出去的 PCM（8kHz，波形级回声判定用）
     func outputPCMSnapshot() -> (samples: [Float], endTime: TimeInterval) {
         signalProbe?.pcm.snapshot() ?? ([], 0)
@@ -346,9 +355,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
             return false
         }
         engine.connect(node, to: engine.mainMixerNode, format: fmt)
-        // P0-3（v55 任务书）：每轮流朗读新建 SignalProbe 实例 = 全新空状态，
-        // 旧会话的包络/PCM/基准不会带入本轮
+        // P0（v56 任务书）：每轮流朗读新建 SignalProbe 实例并显式 reset()，
+        // 双重保证旧会话的包络/PCM/信号闩/时间基准不会带入本轮
         let probe = SignalProbe()
+        probe.reset()
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, avTime in
             probe.feed(buffer, avTime: avTime)
         }
@@ -721,6 +731,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
             let size = raw
             // chunk（头 + 数据）必须完整位于 RIFF 有效范围内
             guard i + 8 + size <= riffEnd else { return nil }
+            // P1（v56 任务书）：奇数长度 chunk 的 padding byte 也必须在
+            // RIFF 有效范围内，下一个 chunk 起始位置不得越界；否则拒绝
+            let nextStart = i + 8 + size + (size % 2)
+            guard nextStart <= riffEnd else { return nil }
             if id == "fmt " {
                 guard size >= 16, i + 24 <= riffEnd else { return nil }
                 // fmt 载荷偏移（chunk 数据区从 i+8 开始）：

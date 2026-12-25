@@ -407,6 +407,8 @@ struct ConversationView: View {
         .background(.thinMaterial)
         .onAppear {
             voice.onEngineRestarted = { SpeechPlayer.shared.resumeEnginePlayback() }
+            // P1（v56 任务书）：真实路由切换时输入/输出两侧回声参考缓冲成对重置
+            voice.onAudioRouteChanged = { SpeechPlayer.shared.resetOutputEchoBuffers() }
         }
     }
 

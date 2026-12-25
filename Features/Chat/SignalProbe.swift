@@ -42,6 +42,18 @@ final class SignalProbe: @unchecked Sendable {
     /// 输出 PCM（8kHz 降采样）：波形级回声判定用
     let pcm = PCMRingBuffer()
 
+    /// P0（v56 任务书）：完整重置——包络、PCM、信号闩全部清空，
+    /// 时间基准锁随之复位（下次 append 重新建立基准）。
+    /// 只清数据，不触碰任何音频引擎；仅在输出引擎重建/探针重初始化/
+    /// 真实路由切换时调用，普通 TTS 句间停顿不得调用（回声参考仍在使用）
+    func reset() {
+        envelope.reset()
+        pcm.reset()
+        lock.lock()
+        _hadSignal = false
+        lock.unlock()
+    }
+
     func feed(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime? = nil) {
         // 硬件时钟基准的 buffer 起始时刻（avTime 参数保留以兼容调用点）
         let t = bufferStartSeconds(buffer)
