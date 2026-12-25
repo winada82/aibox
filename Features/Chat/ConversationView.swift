@@ -925,6 +925,15 @@ struct ConversationView: View {
                         mismatchLogged = true
                         DiagReport.send("barge-vad-hosttime-mismatch micHost=\(voice.micEnvelopeTimeBaseIsHost) outHost=\(speechPlayer.outputEnvelopeTimeBaseIsHost)")
                     }
+                } else if !voice.micEnvelopeTimeBaseIsHost {
+                    // v57（任务书 P0-8）：两端都退回 Date 基准（hostTime 无效）
+                    // 时时间对齐不可靠——禁止依赖包络相关性触发声学打断，
+                    // correlation 置 1（不可判定/回声侧），文字打断不受影响
+                    echoCorrelation = 1
+                    if !mismatchLogged {
+                        mismatchLogged = true
+                        DiagReport.send("barge-vad-timebase-unavailable date-fallback")
+                    }
                 } else if !outputPresent {
                     echoCorrelation = 0
                     mismatchLogged = false

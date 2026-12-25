@@ -394,10 +394,12 @@ final class VoiceInputManager: NSObject, ObservableObject {
         let pcm = micPCM
         let detector = SilenceDetector()
         let onSilence = onSilenceHandler
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            // P1-2（任务书）：用硬件时钟（mach_absolute_time）替代 Date()，
-            // 与输出 tap 同一时间基准，波形互相关才对齐
-            let hostTime = bufferStartSeconds(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, avTime in
+            // v57（任务书 P0）：用回调提供的 AVAudioTime hostTime（硬件采样
+            // 时刻），不再用回调执行时刻估算；与输出 tap 同一转换方法，
+            // 波形互相关才对齐。hostTime 无效时为 nil——环形缓冲退回 Date
+            // 基准并标记，不冒充 hostTime
+            let hostTime = bufferStartSeconds(buffer, avTime: avTime)
             box.append(buffer)
             // P1-1（v54 任务书）：麦克风包络与 PCM 都用 hostTime，
             // 与扬声器端同一时间基准（buffer 起始时刻语义）

@@ -6,27 +6,22 @@ import AVFoundation
 /// 用于判定引擎路径到底有没有出声，杜绝"渲染了但静音"的盲区。
 import Darwin
 
-/// 硬件时钟（秒）：mach_absolute_time 与 AVAudioTime.hostTime 同一时钟源，
-/// 单调且麦克风扇/扬声器 tap 共用——两端 PCM/包络时间对齐的基础。
-/// 注：AVAudioTime 在 iOS 端没有 hostTime/hostTimeScale 成员（build 55 CI 实证），
-/// 故直接用 mach 时钟；buffer 起始时刻 = 回调时刻 - 本段时长
-private let machTimebase: (numer: Double, denom: Double) = {
-    var tb = mach_timebase_info_data_t()
-    mach_timebase_info(&tb)
-    return (Double(tb.numer), Double(tb.denom))
-}()
-
-func hostClockSeconds() -> TimeInterval {
-    let t = mach_absolute_time()
-    return Double(t) * machTimebase.numer / machTimebase.denom / 1_000_000_000
-}
-
-/// buffer 起始时刻（秒，硬件时钟基准）：回调时刻 ≈ 本段末尾，
-/// 起始 = now - frameLength/sampleRate（v54 任务书 P1-1 的「起始时刻」语义）
-func bufferStartSeconds(_ buffer: AVAudioPCMBuffer) -> TimeInterval {
+/// v57（任务书 P0）：buffer 起始时刻（秒，hostTime 硬件时钟基准）。
+/// 使用 installTap 回调提供的 AVAudioTime：hostTime 与 mach_absolute_time
+/// 同一时钟源，是音频 buffer 进入/被调度到音频线程的硬件时刻，而不是回调
+/// 代码的执行时刻。起始时刻 = hostTime - 本段时长（统一「buffer 起始时间」
+/// 语义），输入 tap 与输出 tap 必须使用同一转换。
+/// hostTime 无效时返回 nil——不得把估算时间冒充有效 hostTime；环形缓冲
+/// 收到 nil 会退回 Date 基准并显式标记，该端数据不得用于跨输入/输出的
+/// 相关性判定。
+/// 注意：AVAudioTime 有 hostTime/hostTimeValid 成员（iOS 标准 API）；
+/// 不存在的是 hostTimeScale，不得使用。
+func bufferStartSeconds(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime?) -> TimeInterval? {
+    guard let avTime, avTime.hostTimeValid else { return nil }
     let sr = buffer.format.sampleRate
-    guard sr > 0 else { return hostClockSeconds() }
-    return hostClockSeconds() - Double(buffer.frameLength) / sr
+    guard sr > 0 else { return nil }
+    let hostTime = AVAudioTime.seconds(forHostTime: avTime.hostTime)
+    return hostTime - Double(buffer.frameLength) / sr
 }
 
 final class SignalProbe: @unchecked Sendable {
@@ -44,45 +39,50 @@ final class SignalProbe: @unchecked Sendable {
 
     /// P0（v56 任务书）：完整重置——包络、PCM、信号闩全部清空，
     /// 时间基准锁随之复位（下次 append 重新建立基准）。
-    /// 只清数据，不触碰任何音频引擎；仅在输出引擎重建/探针重初始化/
-    /// 真实路由切换时调用，普通 TTS 句间停顿不得调用（回声参考仍在使用）
+    /// P1（v57 任务书）：包络/PCM 的 reset() 会递增各自的会话 generation，
+    /// feed() 入口快照该 generation 并传给环形缓冲——reset 期间或之后
+    /// 到达的旧会话回调会被缓冲整体丢弃，envelope/pcm/hadSignal 三者
+    /// 始终属于同一探针会话。只清数据，不触碰任何音频引擎；仅在输出
+    /// 引擎重建/探针重初始化/真实路由切换时调用，普通 TTS 句间停顿
+    /// 不得调用（回声参考仍在使用）
     func reset() {
-        envelope.reset()
-        pcm.reset()
         lock.lock()
         _hadSignal = false
         lock.unlock()
+        envelope.reset()
+        pcm.reset()
     }
 
-    func feed(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime? = nil) {
-        // 硬件时钟基准的 buffer 起始时刻（avTime 参数保留以兼容调用点）
-        let t = bufferStartSeconds(buffer)
-        envelope.append(buffer: buffer, time: t)
-        pcm.append(buffer: buffer, time: t)
+    func feed(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime?) {
+        // v57（任务书 P1）：入口快照会话 generation；reset() 递增后旧
+        // 会话回调携带的 generation 与缓冲不匹配，数据被丢弃
+        let gen = envelope.currentGeneration
+        // v57（任务书 P0）：时间戳用回调提供的 AVAudioTime hostTime；
+        // 无效时为 nil，缓冲退回 Date 基准并标记，不冒充 hostTime
+        let t = bufferStartSeconds(buffer, avTime: avTime)
+        envelope.append(buffer: buffer, time: t, sessionGeneration: gen)
+        pcm.append(buffer: buffer, time: t, sessionGeneration: gen)
+        // 信号扫描不持锁（实时音频线程），只在确认会话未切换后写闩
+        var found = false
         if let ch = buffer.floatChannelData?[0] {
             let n = Int(buffer.frameLength)
             var i = 0
             while i < n {
                 let v = ch[i]
-                if v > 0.001 || v < -0.001 {
-                    lock.lock(); _hadSignal = true; lock.unlock()
-                    return
-                }
+                if v > 0.001 || v < -0.001 { found = true; break }
                 i += 1
             }
-            return
-        }
-        if let ch = buffer.int16ChannelData?[0] {
+        } else if let ch = buffer.int16ChannelData?[0] {
             let n = Int(buffer.frameLength)
             var i = 0
             while i < n {
                 let v = Int(ch[i])
-                if v > 30 || v < -30 {
-                    lock.lock(); _hadSignal = true; lock.unlock()
-                    return
-                }
+                if v > 30 || v < -30 { found = true; break }
                 i += 1
             }
+        }
+        if found, envelope.currentGeneration == gen {
+            lock.lock(); _hadSignal = true; lock.unlock()
         }
     }
 }

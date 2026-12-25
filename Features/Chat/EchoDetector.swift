@@ -23,19 +23,30 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
     /// 混用时相关性的绝对时间对齐无意义（v54 任务书 P1-1）
     private(set) var timeBaseIsHostTime = false
     private var baseLocked = false
+    /// v57（任务书 P1）：会话 generation——reset() 递增；携带旧
+    /// generation 的 append 整体丢弃，旧会话数据不污染新会话
+    private var generation = 0
+    var currentGeneration: Int {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
 
     /// 从 PCM buffer 计算包络并写入（音频线程调用，不拷贝整段数据）。
     /// time：本段「起始时刻」（秒）——统一以 buffer 起始时间为基准，
     /// 帧时间 = start + i/sr。nil 表示 hostTime 无效，退回 Date() 并
     /// 以 (Date() - 时长) 换算起始时刻；与已锁定的基准不一致时丢弃该段，
     /// 绝不混合两种基准的数据
-    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
+    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil, sessionGeneration: Int? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
         guard n > 0, sr > 0 else { return }
         let useHost = time != nil
         lock.lock()
+        if let sg = sessionGeneration, sg != generation {
+            lock.unlock()
+            return  // v57：旧会话回调，整体丢弃
+        }
         if !baseLocked {
             baseLocked = true
             timeBaseIsHostTime = useHost
@@ -57,6 +68,10 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
             let rms = (sum / Float(end - i)).squareRoot()
             let t = start + Double(i) / sr
             lock.lock()
+            if let sg = sessionGeneration, sg != generation {
+                lock.unlock()
+                return  // v57：处理中途发生 reset，本段剩余帧丢弃
+            }
             frames.append(EnvelopeFrame(time: t, rms: rms))
             if frames.count > capacity {
                 frames.removeFirst(frames.count - capacity)
@@ -85,6 +100,7 @@ final class EnvelopeRingBuffer: @unchecked Sendable {
         frames.removeAll()
         baseLocked = false
         timeBaseIsHostTime = false
+        generation &+= 1  // v57：旧会话回调凭 generation 失配被丢弃
         lock.unlock()
     }
 }
@@ -200,16 +216,27 @@ final class PCMRingBuffer: @unchecked Sendable {
     /// 时间基准：hostTime（硬件时钟）或 Date（回退），环内禁止混用
     private(set) var timeBaseIsHostTime = false
     private var baseLocked = false
+    /// v57（任务书 P1）：会话 generation——reset() 递增；旧 generation
+    /// 的 append 整体丢弃
+    private var generation = 0
+    var currentGeneration: Int {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
 
     /// time：本段「起始时刻」（秒）——统一以 buffer 起始时间为基准；
     /// nil 时退回 Date() 并换算起始时刻；与已锁定基准不一致时丢弃该段
-    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil) {
+    func append(buffer: AVAudioPCMBuffer, time: TimeInterval? = nil, sessionGeneration: Int? = nil) {
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         let sr = buffer.format.sampleRate
         guard n > 0, sr > 0 else { return }
         let useHost = time != nil
         lock.lock()
+        if let sg = sessionGeneration, sg != generation {
+            lock.unlock()
+            return  // v57：旧会话回调，整体丢弃
+        }
         if !baseLocked {
             baseLocked = true
             timeBaseIsHostTime = useHost
@@ -232,6 +259,10 @@ final class PCMRingBuffer: @unchecked Sendable {
         let outRate = sr / Double(step)
         let start = time ?? (Date().timeIntervalSinceReferenceDate - Double(n) / sr)
         lock.lock()
+        if let sg = sessionGeneration, sg != generation {
+            lock.unlock()
+            return  // v57：降采样期间发生 reset，本段丢弃
+        }
         samples.append(contentsOf: decimated)
         if samples.count > capacity {
             samples.removeFirst(samples.count - capacity)
@@ -253,6 +284,7 @@ final class PCMRingBuffer: @unchecked Sendable {
         endTime = 0
         baseLocked = false
         timeBaseIsHostTime = false
+        generation &+= 1  // v57：旧会话回调凭 generation 失配被丢弃
         lock.unlock()
     }
 }
