@@ -4,13 +4,29 @@ import AVFoundation
 /// 测量真正到达输出的声音信号是否非零（闩锁式探针）。
 /// AVAudioEngine「已渲染」不等于「有声音」：探针挂在混音器输出上直接测幅度，
 /// 用于判定引擎路径到底有没有出声，杜绝"渲染了但静音"的盲区。
-/// AVAudioTime → 绝对时间戳（秒，hostTime 基准）；hostTime 无效（0）时返回 nil。
-/// AVAudioTime 对应 buffer「第一个采样」的时刻，即本段起始时间——
-/// 麦克风和输出都换算到同一基准、同一「起始时刻」语义，时间对齐才可靠
-/// （v54 任务书 P1-1）
-func audioHostTimeSeconds(_ avTime: AVAudioTime?) -> TimeInterval? {
-    guard let avTime, avTime.hostTime != 0, avTime.hostTimeScale > 0 else { return nil }
-    return Double(avTime.hostTime) / Double(avTime.hostTimeScale)
+import Darwin
+
+/// 硬件时钟（秒）：mach_absolute_time 与 AVAudioTime.hostTime 同一时钟源，
+/// 单调且麦克风扇/扬声器 tap 共用——两端 PCM/包络时间对齐的基础。
+/// 注：AVAudioTime 在 iOS 端没有 hostTime/hostTimeScale 成员（build 55 CI 实证），
+/// 故直接用 mach 时钟；buffer 起始时刻 = 回调时刻 - 本段时长
+private let machTimebase: (numer: Double, denom: Double) = {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    return (Double(tb.numer), Double(tb.denom))
+}()
+
+func hostClockSeconds() -> TimeInterval {
+    let t = mach_absolute_time()
+    return Double(t) * machTimebase.numer / machTimebase.denom / 1_000_000_000
+}
+
+/// buffer 起始时刻（秒，硬件时钟基准）：回调时刻 ≈ 本段末尾，
+/// 起始 = now - frameLength/sampleRate（v54 任务书 P1-1 的「起始时刻」语义）
+func bufferStartSeconds(_ buffer: AVAudioPCMBuffer) -> TimeInterval {
+    let sr = buffer.format.sampleRate
+    guard sr > 0 else { return hostClockSeconds() }
+    return hostClockSeconds() - Double(buffer.frameLength) / sr
 }
 
 final class SignalProbe: @unchecked Sendable {
@@ -27,7 +43,8 @@ final class SignalProbe: @unchecked Sendable {
     let pcm = PCMRingBuffer()
 
     func feed(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime? = nil) {
-        let t = audioHostTimeSeconds(avTime)
+        // 硬件时钟基准的 buffer 起始时刻（avTime 参数保留以兼容调用点）
+        let t = bufferStartSeconds(buffer)
         envelope.append(buffer: buffer, time: t)
         pcm.append(buffer: buffer, time: t)
         if let ch = buffer.floatChannelData?[0] {
