@@ -14,10 +14,10 @@ import Darwin
 /// hostTime 无效时返回 nil——不得把估算时间冒充有效 hostTime；环形缓冲
 /// 收到 nil 会退回 Date 基准并显式标记，该端数据不得用于跨输入/输出的
 /// 相关性判定。
-/// 注意：AVAudioTime 有 hostTime/hostTimeValid 成员（iOS 标准 API）；
+/// 注意：AVAudioTime 有 hostTime/isHostTimeValid 成员（iOS 标准 API）；
 /// 不存在的是 hostTimeScale，不得使用。
 func bufferStartSeconds(_ buffer: AVAudioPCMBuffer, avTime: AVAudioTime?) -> TimeInterval? {
-    guard let avTime, avTime.hostTimeValid else { return nil }
+    guard let avTime, avTime.isHostTimeValid else { return nil }
     let sr = buffer.format.sampleRate
     guard sr > 0 else { return nil }
     let hostTime = AVAudioTime.seconds(forHostTime: avTime.hostTime)
