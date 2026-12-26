@@ -83,6 +83,10 @@ final class SpeechPlayer: NSObject, ObservableObject {
 
         if !keepAudioSession {
             configureAudioSessionForPlayback()
+        } else {
+            // 拾音会话（playAndRecord + VPIO）下朗读：显式把输出钉在扬声器，
+            // 防止 voiceChat 模式被系统路由回听筒（朗读默认外放）
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
         }
 
         let engine = SettingsStore.shared.settings.ttsEngine
